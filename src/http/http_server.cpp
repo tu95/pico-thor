@@ -708,12 +708,14 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
     auto tracker = std::make_shared<RequestTracker>(self.metrics_, "/v1/chat/completions", "openai", stream);
 
     RenderedPrompt rp;
+    ojson tool_schemas;
     try {
         ojson messages = body.contains("messages") ? body["messages"] : ojson::array();
         ojson tools = body.contains("tools") ? body["tools"] : ojson();
         if (body.contains("tool_choice")) {
             std::tie(messages, tools) = apply_tool_choice(messages, tools, body["tool_choice"]);
         }
+        tool_schemas = tools;
         if (body.contains("response_format")) {
             messages = apply_response_format(messages, body["response_format"]);
         }
@@ -791,6 +793,7 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
             parse_ids = gen_ids;
         }
         auto parsed = safe_parse_assistant_output(parse_ids, self.tok_);
+        normalize_tool_call_argument_types(parsed, tool_schemas);
 
         std::string content_str = parsed.content.value_or("");
         std::string matched_stop;
@@ -868,7 +871,7 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
     res.set_chunked_content_provider(
         "text/event-stream; charset=utf-8",
         [&self, gen_stream, tracker, mon_id, cid, created, model_name, prompt_len, n_imgs,
-         starts_in_think, stop_strs, include_usage](size_t, httplib::DataSink& sink) -> bool {
+         starts_in_think, stop_strs, include_usage, tool_schemas](size_t, httplib::DataSink& sink) -> bool {
             bool in_think = starts_in_think;
             bool in_tool = false;
             bool sent_role = false;
@@ -974,6 +977,7 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
                     if (tid == TOK_TOOL_CALL_C) {
                         in_tool = false;
                         auto parsed = safe_parse_assistant_output(tool_ids, self.tok_);
+                        normalize_tool_call_argument_types(parsed, tool_schemas);
                         if (!parsed.tool_calls.empty()) {
                             for (const auto& tc : parsed.tool_calls) {
                                 had_tool_calls = true;
@@ -1348,11 +1352,13 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
     auto tracker = std::make_shared<RequestTracker>(self.metrics_, "/v1/messages", "anthropic", stream);
 
     RenderedPrompt rp;
+    ojson tool_schemas;
     try {
         auto [messages, tools] = anthropic_to_openai_messages(body);
         if (body.contains("tool_choice")) {
             std::tie(messages, tools) = apply_tool_choice(messages, tools, body["tool_choice"]);
         }
+        tool_schemas = tools;
         if (body.contains("output_config") && body["output_config"].is_object() &&
             body["output_config"].contains("format") && body["output_config"]["format"].is_object()) {
             messages = apply_response_format(messages, body["output_config"]["format"]);
@@ -1426,6 +1432,7 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
             parse_ids = gen_ids;
         }
         auto parsed = safe_parse_assistant_output(parse_ids, self.tok_);
+        normalize_tool_call_argument_types(parsed, tool_schemas);
 
         ojson content_blocks = ojson::array();
         if (parsed.reasoning_content.has_value() && !parsed.reasoning_content->empty()) {
@@ -1496,7 +1503,7 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
     res.set_chunked_content_provider(
         "text/event-stream; charset=utf-8",
         [&self, gen_stream, tracker, mon_id, mid, model_name, prompt_len, n_imgs,
-         starts_in_think, stop_seqs](size_t, httplib::DataSink& sink) -> bool {
+         starts_in_think, stop_seqs, tool_schemas](size_t, httplib::DataSink& sink) -> bool {
             bool client_dead = false;
             bool hit_stop_seq = false;
             std::string matched_stop;
@@ -1665,6 +1672,7 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
                     if (tid == TOK_TOOL_CALL_C) {
                         in_tool = false;
                         auto parsed = safe_parse_assistant_output(tool_ids, self.tok_);
+                        normalize_tool_call_argument_types(parsed, tool_schemas);
                         if (!parsed.tool_calls.empty()) {
                             for (const auto& tc : parsed.tool_calls) {
                                 had_tool = true;
@@ -1823,11 +1831,13 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
     auto tracker = std::make_shared<RequestTracker>(self.metrics_, "/v1/responses", "openai", stream);
 
     RenderedPrompt rp;
+    ojson tool_schemas;
     try {
         auto [messages, tools] = responses_input_to_openai_messages(body);
         if (body.contains("tool_choice")) {
             std::tie(messages, tools) = apply_tool_choice(messages, tools, body["tool_choice"]);
         }
+        tool_schemas = tools;
         ojson fmt;
         if (body.contains("text") && body["text"].is_object() && body["text"].contains("format")) {
             fmt = body["text"]["format"];
@@ -1906,6 +1916,7 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
             parse_ids = gen_ids;
         }
         auto parsed = safe_parse_assistant_output(parse_ids, self.tok_);
+        normalize_tool_call_argument_types(parsed, tool_schemas);
 
         ojson output_items = ojson::array();
         int32_t reasoning_toks = 0;
@@ -1987,7 +1998,7 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
     res.set_chunked_content_provider(
         "text/event-stream; charset=utf-8",
         [&self, gen_stream, tracker, mon_id, resp_id, created_at, model_name, prompt_len, n_imgs,
-         starts_in_think](size_t, httplib::DataSink& sink) -> bool {
+         starts_in_think, tool_schemas](size_t, httplib::DataSink& sink) -> bool {
             bool client_dead = false;
             int seq = 0;
 
@@ -2140,6 +2151,7 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
                     if (tid == TOK_TOOL_CALL_C) {
                         in_tool = false;
                         auto parsed = safe_parse_assistant_output(tool_ids, self.tok_);
+                        normalize_tool_call_argument_types(parsed, tool_schemas);
                         if (!parsed.tool_calls.empty()) {
                             for (const auto& tc : parsed.tool_calls) {
                                 had_fc = true;

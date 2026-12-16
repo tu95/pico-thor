@@ -6,11 +6,15 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <charconv>
+#include <cerrno>
 #include <iomanip>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <set>
 
 namespace pico_http {
 
@@ -224,12 +228,11 @@ ojson parse_parameters_xml(std::string_view body) {
             next_pos = close_tag + 12;
         }
 
-        std::string val_str(body.substr(val_start, val_end - val_start));
-        try {
-            args[key] = ojson::parse(val_str);
-        } catch (...) {
-            args[key] = val_str;
-        }
+        // Keep the raw parameter text here.  Qwen XML tool calls do not carry
+        // JSON Schema type information; the request tool schema is applied
+        // later by normalize_tool_call_argument_types().  Parsing a numeric
+        // looking string ID here would incorrectly turn it into a JSON number.
+        args[key] = std::string(body.substr(val_start, val_end - val_start));
         pos = next_pos;
     }
     return args;
@@ -273,6 +276,335 @@ bool parse_single_toolcall_fullmatch(std::string_view inner, ParsedToolCall& out
     out.name = std::move(name);
     out.arguments = parse_parameters_xml(body);
     return true;
+}
+
+std::string ascii_lower(std::string value) {
+    for (char& c : value) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return value;
+}
+
+std::string normalize_schema_type(const std::string& type) {
+    const std::string out = ascii_lower(unicode_strip(type));
+    if (out == "str" || out == "text" || out == "varchar" || out == "char" || out == "enum") return "string";
+    if (out == "int" || out == "int32" || out == "int64" || out == "uint" ||
+        out == "uint32" || out == "uint64" || out == "long" || out == "short" ||
+        out == "unsigned") return "integer";
+    if (out == "float" || out == "float32" || out == "float64" || out == "double") return "number";
+    if (out == "bool") return "boolean";
+    if (out == "dict") return "object";
+    if (out == "arr" || out == "list" || out == "sequence") return "array";
+    return out;
+}
+
+void collect_schema_types(const ojson& schema, std::set<std::string>& types) {
+    if (!schema.is_object()) {
+        types.insert("string");
+        return;
+    }
+
+    std::set<std::string> local;
+    auto type_it = schema.find("type");
+    if (type_it != schema.end()) {
+        if (type_it->is_string()) {
+            local.insert(normalize_schema_type(type_it->get<std::string>()));
+        } else if (type_it->is_array()) {
+            for (const auto& t : *type_it) {
+                if (t.is_string()) local.insert(normalize_schema_type(t.get<std::string>()));
+            }
+        }
+    }
+
+    auto enum_it = schema.find("enum");
+    if (enum_it != schema.end() && enum_it->is_array() && !enum_it->empty()) {
+        for (const auto& v : *enum_it) {
+            if (v.is_null()) local.insert("null");
+            else if (v.is_boolean()) local.insert("boolean");
+            else if (v.is_number_integer() || v.is_number_unsigned()) local.insert("integer");
+            else if (v.is_number_float()) local.insert("number");
+            else if (v.is_string()) local.insert("string");
+            else if (v.is_array()) local.insert("array");
+            else if (v.is_object()) local.insert("object");
+        }
+    }
+
+    auto const_it = schema.find("const");
+    if (const_it != schema.end()) {
+        const ojson& v = *const_it;
+        if (v.is_null()) local.insert("null");
+        else if (v.is_boolean()) local.insert("boolean");
+        else if (v.is_number_integer() || v.is_number_unsigned()) local.insert("integer");
+        else if (v.is_number_float()) local.insert("number");
+        else if (v.is_string()) local.insert("string");
+        else if (v.is_array()) local.insert("array");
+        else if (v.is_object()) local.insert("object");
+    }
+
+    for (const char* field : {"anyOf", "oneOf", "allOf"}) {
+        auto it = schema.find(field);
+        if (it == schema.end() || !it->is_array()) continue;
+        for (const auto& choice : *it) collect_schema_types(choice, local);
+    }
+
+    // Some generated schemas omit "type" but still constrain the value by
+    // shape. Infer the container type so raw XML JSON text can be decoded and
+    // recursed into consistently.
+    if (!schema.contains("type")) {
+        if (schema.contains("properties") || schema.contains("additionalProperties")) {
+            local.insert("object");
+        }
+        if (schema.contains("items") || schema.contains("prefixItems")) {
+            local.insert("array");
+        }
+    }
+
+    if (local.empty()) local.insert("string");
+    types.insert(local.begin(), local.end());
+}
+
+std::set<std::string> schema_types(const ojson& schema) {
+    std::set<std::string> types;
+    collect_schema_types(schema, types);
+    return types;
+}
+
+bool json_value_is_finite(const ojson& value) {
+    if (value.is_number_float()) return std::isfinite(value.get<double>());
+    if (value.is_array()) {
+        for (const auto& v : value) if (!json_value_is_finite(v)) return false;
+        return true;
+    }
+    if (value.is_object()) {
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            if (!json_value_is_finite(it.value())) return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+bool coerce_string_to_type(const std::string& raw, const std::string& type, ojson& out) {
+    const std::string s = unicode_strip(raw);
+    if (type == "null") {
+        if (ascii_lower(s) == "null") { out = ojson(); return true; }
+        return false;
+    }
+    if (type == "string") {
+        out = raw;
+        return true;
+    }
+    if (type == "integer") {
+        if (s.empty()) return false;
+        char* end = nullptr;
+        errno = 0;
+        const long long parsed = std::strtoll(s.c_str(), &end, 10);
+        if (end == s.c_str() + s.size() && errno != ERANGE) {
+            out = static_cast<std::int64_t>(parsed);
+            return true;
+        }
+        return false;
+    }
+    if (type == "number") {
+        if (s.empty()) return false;
+        char* end = nullptr;
+        errno = 0;
+        const double parsed = std::strtod(s.c_str(), &end);
+        if (end != s.c_str() + s.size() || errno == ERANGE || !std::isfinite(parsed)) return false;
+        if (parsed == std::trunc(parsed) &&
+            parsed >= static_cast<double>(std::numeric_limits<std::int64_t>::min()) &&
+            parsed <= static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
+            out = static_cast<std::int64_t>(parsed);
+        } else {
+            out = parsed;
+        }
+        return true;
+    }
+    if (type == "boolean") {
+        const std::string lower = ascii_lower(s);
+        if (lower == "true" || lower == "1") { out = true; return true; }
+        if (lower == "false" || lower == "0") { out = false; return true; }
+        return false;
+    }
+    if (type == "object" || type == "array") {
+        try {
+            const ojson parsed = ojson::parse(s);
+            if (!json_value_is_finite(parsed)) return false;
+            if (type == "object" && !parsed.is_object()) return false;
+            if (type == "array" && !parsed.is_array()) return false;
+            out = parsed;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+    return false;
+}
+
+ojson coerce_string_to_schema_types(const std::string& raw, const std::set<std::string>& types) {
+    static constexpr const char* kPriority[] = {
+        "null", "integer", "number", "boolean", "object", "array", "string"
+    };
+    ojson coerced;
+    for (const char* type : kPriority) {
+        if (types.find(type) == types.end()) continue;
+        if (coerce_string_to_type(raw, type, coerced)) return coerced;
+    }
+    try {
+        const ojson parsed = ojson::parse(unicode_strip(raw));
+        if (json_value_is_finite(parsed)) return parsed;
+    } catch (...) {}
+    return ojson(raw);
+}
+
+ojson merge_all_of_schema(const ojson& schema) {
+    ojson merged = schema;
+    const auto types = schema_types(schema);
+    merged.erase("allOf");
+    if (types.size() == 1) {
+        merged["type"] = *types.begin();
+    } else if (types.size() > 1) {
+        merged["type"] = ojson::array();
+        for (const auto& type : types) merged["type"].push_back(type);
+    }
+    auto all_it = schema.find("allOf");
+    if (all_it == schema.end() || !all_it->is_array()) return merged;
+
+    for (const auto& choice : *all_it) {
+        if (!choice.is_object()) continue;
+        auto props_it = choice.find("properties");
+        if (props_it != choice.end() && props_it->is_object()) {
+            if (!merged.contains("properties") || !merged["properties"].is_object()) {
+                merged["properties"] = ojson::object();
+            }
+            for (auto pit = props_it->begin(); pit != props_it->end(); ++pit) {
+                merged["properties"][pit.key()] = pit.value();
+            }
+        }
+        auto add_it = choice.find("additionalProperties");
+        if (add_it != choice.end() && add_it->is_object()) {
+            merged["additionalProperties"] = *add_it;
+        }
+        auto items_it = choice.find("items");
+        if (items_it != choice.end() && items_it->is_object()) {
+            merged["items"] = *items_it;
+        }
+        auto prefix_it = choice.find("prefixItems");
+        if (prefix_it != choice.end() && prefix_it->is_array()) {
+            merged["prefixItems"] = *prefix_it;
+        }
+    }
+    return merged;
+}
+
+void coerce_json_value(ojson& value, const ojson& schema);
+
+const ojson* find_matching_union_branch(const ojson& value, const ojson& schema) {
+    if (!schema.is_object()) return nullptr;
+    for (const char* field : {"anyOf", "oneOf"}) {
+        auto it = schema.find(field);
+        if (it == schema.end() || !it->is_array()) continue;
+        for (const auto& choice : *it) {
+            if (!choice.is_object()) continue;
+            const auto types = schema_types(choice);
+            if (value.is_object() && types.count("object")) return &choice;
+            if (value.is_array() && types.count("array")) return &choice;
+        }
+    }
+    return nullptr;
+}
+
+void coerce_object_fields(ojson& value, const ojson& schema) {
+    if (!value.is_object() || !schema.is_object()) return;
+    const ojson* props = nullptr;
+    if (schema.contains("properties") && schema["properties"].is_object()) {
+        props = &schema["properties"];
+    }
+    if (props) {
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            auto p = props->find(it.key());
+            if (p != props->end()) coerce_json_value(it.value(), *p);
+        }
+    }
+    if (schema.contains("additionalProperties") && schema["additionalProperties"].is_object()) {
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            if (!props || !props->contains(it.key())) {
+                coerce_json_value(it.value(), schema["additionalProperties"]);
+            }
+        }
+    }
+}
+
+void coerce_array_items(ojson& value, const ojson& schema) {
+    if (!value.is_array() || !schema.is_object()) return;
+
+    // JSON Schema 2020-12 tuple validation: prefixItems handles the first N
+    // entries, and items applies only to entries after that prefix. Draft-07
+    // tuple form (items as an array) is accepted as a compatibility fallback.
+    const ojson* prefix = nullptr;
+    if (schema.contains("prefixItems") && schema["prefixItems"].is_array()) {
+        prefix = &schema["prefixItems"];
+    } else if (schema.contains("items") && schema["items"].is_array()) {
+        prefix = &schema["items"];
+    }
+    if (prefix) {
+        const size_t n = std::min(value.size(), prefix->size());
+        for (size_t i = 0; i < n; ++i) {
+            if ((*prefix)[i].is_object()) coerce_json_value(value[i], (*prefix)[i]);
+        }
+    }
+    if (schema.contains("items") && schema["items"].is_object()) {
+        const size_t start = prefix ? prefix->size() : 0;
+        for (size_t i = start; i < value.size(); ++i) {
+            coerce_json_value(value[i], schema["items"]);
+        }
+    }
+}
+
+void coerce_json_value(ojson& value, const ojson& schema) {
+    if (!schema.is_object()) return;
+    if (schema.contains("allOf") && schema["allOf"].is_array()) {
+        const ojson merged = merge_all_of_schema(schema);
+        coerce_json_value(value, merged);
+        return;
+    }
+    const auto types = schema_types(schema);
+
+    if (value.is_string()) {
+        value = coerce_string_to_schema_types(value.get_ref<const std::string&>(), types);
+        if (!value.is_object() && !value.is_array()) return;
+    }
+
+    if (value.is_object()) {
+        coerce_object_fields(value, schema);
+        if (const ojson* branch = find_matching_union_branch(value, schema)) {
+            coerce_json_value(value, *branch);
+        }
+        return;
+    }
+
+    if (value.is_array()) {
+        coerce_array_items(value, schema);
+        if (const ojson* branch = find_matching_union_branch(value, schema)) {
+            coerce_json_value(value, *branch);
+        }
+        return;
+    }
+
+    value = coerce_string_to_schema_types(value.dump(), types);
+}
+
+const ojson* find_tool_parameters(const ojson& tools, const std::string& tool_name) {
+    if (!tools.is_array()) return nullptr;
+    for (const auto& tool : tools) {
+        if (!tool.is_object()) continue;
+        const ojson* fn = &tool;
+        if (tool.contains("function") && tool["function"].is_object()) fn = &tool["function"];
+        if (json_str_or_empty(*fn, "name") != tool_name) continue;
+        auto p = fn->find("parameters");
+        if (p != fn->end() && p->is_object()) return &*p;
+    }
+    return nullptr;
 }
 
 }  // namespace
@@ -1137,6 +1469,14 @@ ParsedAssistantOutput safe_parse_assistant_output(
         }
         if (!plain.empty()) out.content = std::move(plain);
         return out;
+    }
+}
+
+void normalize_tool_call_argument_types(ParsedAssistantOutput& out, const ojson& tools) {
+    for (auto& tc : out.tool_calls) {
+        const ojson* params = find_tool_parameters(tools, tc.name);
+        if (!params) continue;
+        coerce_json_value(tc.arguments, *params);
     }
 }
 
