@@ -56,7 +56,7 @@ OBJS := $(patsubst $(SRC_DIR)/%.cu,$(BUILD_DIR)/%.o,$(CU_SRCS)) \
 
 TARGET := $(BUILD_DIR)/pico-qwen4
 
-.PHONY: all clean dirs test-loader test-antiloop
+.PHONY: all clean dirs test-loader test-antiloop test-tool-schema
 
 all: dirs $(TARGET)
 
@@ -98,5 +98,10 @@ test-antiloop: dirs $(SRC_DIR)/antiloop.hpp tests/test_antiloop.cpp
 test-spec-tree: dirs $(SRC_DIR)/spec_tree.hpp tests/test_spec_tree.cpp
 	$(CXX) $(CXXFLAGS) -I$(SRC_DIR) tests/test_spec_tree.cpp -o $(BUILD_DIR)/test_spec_tree
 	./$(BUILD_DIR)/test_spec_tree
+
+# Host-only JSON Schema tool-call argument coercion test (no GPU required)
+test-tool-schema: dirs tests/test_tool_schema_coercion.cpp tests/tool_schema_coercion_cases.json
+	$(CXX) $(CXXFLAGS) -fopenmp -I$(SRC_DIR) tests/test_tool_schema_coercion.cpp $(SRC_DIR)/http/qwen4_chat.cpp $(SRC_DIR)/http/tokenizer.cpp -o $(BUILD_DIR)/test_tool_schema_coercion
+	./$(BUILD_DIR)/test_tool_schema_coercion tests/tool_schema_coercion_cases.json
 clean:
 	rm -rf $(BUILD_DIR)

@@ -1,0 +1,1000 @@
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "case_01_type_array_string_null",
+        "description": "Test tool for schema case case_01_type_array_string_null.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_02_type_array_integer_null",
+        "description": "Test tool for schema case case_02_type_array_integer_null.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_03_anyof_string_null",
+        "description": "Test tool for schema case case_03_anyof_string_null.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_04_anyof_integer_string",
+        "description": "Test tool for schema case case_04_anyof_integer_string.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_05_oneof_number_string",
+        "description": "Test tool for schema case case_05_oneof_number_string.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_06_allof_integer_null",
+        "description": "Test tool for schema case case_06_allof_integer_null.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "allOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_07_enum_string",
+        "description": "Test tool for schema case case_07_enum_string.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "enum": [
+                "A",
+                "B"
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_08_enum_integer",
+        "description": "Test tool for schema case case_08_enum_integer.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "enum": [
+                1,
+                2
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_09_nested_object_integer",
+        "description": "Test tool for schema case case_09_nested_object_integer.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "object",
+              "properties": {
+                "count": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "count"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_10_array_items_integer",
+        "description": "Test tool for schema case case_10_array_items_integer.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_11_array_items_object",
+        "description": "Test tool for schema case case_11_array_items_object.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "count": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "count"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_12_number_whole_normalized",
+        "description": "Test tool for schema case case_12_number_whole_normalized.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_13_number_trailing_dot",
+        "description": "Test tool for schema case case_13_number_trailing_dot.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_14_boolean_with_spaces",
+        "description": "Test tool for schema case case_14_boolean_with_spaces.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_15_additional_properties_integer",
+        "description": "Test tool for schema case case_15_additional_properties_integer.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer"
+              }
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_16_prefix_items_tuple",
+        "description": "Test tool for schema case case_16_prefix_items_tuple.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_17_const_string",
+        "description": "Test tool for schema case case_17_const_string.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "const": "abc"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_18_anyof_object_properties",
+        "description": "Test tool for schema case case_18_anyof_object_properties.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "count": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "count"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_19_oneof_array_items",
+        "description": "Test tool for schema case case_19_oneof_array_items.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_20_allof_object_properties",
+        "description": "Test tool for schema case case_20_allof_object_properties.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "allOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "count": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_21_allof_integer",
+        "description": "Test tool for schema case case_21_allof_integer.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "allOf": [
+                {
+                  "type": "integer"
+                }
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_22_prefix_items_items_non_overlap",
+        "description": "Test tool for schema case case_22_prefix_items_items_non_overlap.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ],
+              "items": {
+                "type": "integer"
+              }
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_23_root_properties_with_anyof",
+        "description": "Test tool for schema case case_23_root_properties_with_anyof.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "object",
+              "properties": {
+                "root_count": {
+                  "type": "integer"
+                }
+              },
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "branch_count": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_24_null_uppercase",
+        "description": "Test tool for schema case case_24_null_uppercase.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_25_untyped_properties",
+        "description": "Test tool for schema case case_25_untyped_properties.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "properties": {
+                "count": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_26_prefix_items_without_type",
+        "description": "Test tool for schema case case_26_prefix_items_without_type.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "prefixItems": [
+                {
+                  "type": "integer"
+                }
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_27_properties_plus_additional",
+        "description": "Test tool for schema case case_27_properties_plus_additional.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": {
+                "type": "integer"
+              }
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "case_28_nested_allof_in_property",
+        "description": "Test tool for schema case case_28_nested_allof_in_property.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "object",
+              "properties": {
+                "count": {
+                  "allOf": [
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "name": {
+                  "allOf": [
+                    {
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "type_array_string_null",
+      "tool": "case_01_type_array_string_null",
+      "prompt": "调用 case_01_type_array_string_null，value 为 null。",
+      "raw": "null",
+      "expected": null
+    },
+    {
+      "name": "type_array_integer_null",
+      "tool": "case_02_type_array_integer_null",
+      "prompt": "调用 case_02_type_array_integer_null，value 为 42。",
+      "raw": "42",
+      "expected": 42
+    },
+    {
+      "name": "anyof_string_null",
+      "tool": "case_03_anyof_string_null",
+      "prompt": "调用 case_03_anyof_string_null，value 为 8080。",
+      "raw": "8080",
+      "expected": "8080"
+    },
+    {
+      "name": "anyof_integer_string",
+      "tool": "case_04_anyof_integer_string",
+      "prompt": "调用 case_04_anyof_integer_string，value 为 8080。",
+      "raw": "8080",
+      "expected": 8080
+    },
+    {
+      "name": "oneof_number_string",
+      "tool": "case_05_oneof_number_string",
+      "prompt": "调用 case_05_oneof_number_string，value 为 3.14。",
+      "raw": "3.14",
+      "expected": 3.14
+    },
+    {
+      "name": "allof_integer_null",
+      "tool": "case_06_allof_integer_null",
+      "prompt": "调用 case_06_allof_integer_null，value 为 42。",
+      "raw": "42",
+      "expected": 42
+    },
+    {
+      "name": "enum_string",
+      "tool": "case_07_enum_string",
+      "prompt": "调用 case_07_enum_string，value 为 A。",
+      "raw": "A",
+      "expected": "A"
+    },
+    {
+      "name": "enum_integer",
+      "tool": "case_08_enum_integer",
+      "prompt": "调用 case_08_enum_integer，value 为 1。",
+      "raw": "1",
+      "expected": 1
+    },
+    {
+      "name": "nested_object_integer",
+      "tool": "case_09_nested_object_integer",
+      "prompt": "调用 case_09_nested_object_integer，value 为 {\"count\":\"42\"}。",
+      "raw": {
+        "count": "42"
+      },
+      "expected": {
+        "count": 42
+      }
+    },
+    {
+      "name": "array_items_integer",
+      "tool": "case_10_array_items_integer",
+      "prompt": "调用 case_10_array_items_integer，value 为 [\"42\",\"5\"]。",
+      "raw": [
+        "42",
+        "5"
+      ],
+      "expected": [
+        42,
+        5
+      ]
+    },
+    {
+      "name": "array_items_object",
+      "tool": "case_11_array_items_object",
+      "prompt": "调用 case_11_array_items_object，value 为 [{\"count\":\"42\"}]。",
+      "raw": [
+        {
+          "count": "42"
+        }
+      ],
+      "expected": [
+        {
+          "count": 42
+        }
+      ]
+    },
+    {
+      "name": "number_whole_normalized",
+      "tool": "case_12_number_whole_normalized",
+      "prompt": "调用 case_12_number_whole_normalized，value 为 5.0。",
+      "raw": "5.0",
+      "expected": 5
+    },
+    {
+      "name": "number_trailing_dot",
+      "tool": "case_13_number_trailing_dot",
+      "prompt": "调用 case_13_number_trailing_dot，value 为 108.。",
+      "raw": "108.",
+      "expected": 108
+    },
+    {
+      "name": "boolean_with_spaces",
+      "tool": "case_14_boolean_with_spaces",
+      "prompt": "调用 case_14_boolean_with_spaces，value 字符串为 “ true ”，注意保留前后空格。",
+      "raw": " true ",
+      "expected": true
+    },
+    {
+      "name": "additional_properties_integer",
+      "tool": "case_15_additional_properties_integer",
+      "prompt": "调用 case_15_additional_properties_integer，value 为 {\"x\":\"42\"}。",
+      "raw": {
+        "x": "42"
+      },
+      "expected": {
+        "x": 42
+      }
+    },
+    {
+      "name": "prefix_items_tuple",
+      "tool": "case_16_prefix_items_tuple",
+      "prompt": "调用 case_16_prefix_items_tuple，value 为 [\"1\",\"two\",true]。",
+      "raw": [
+        "1",
+        "two",
+        true
+      ],
+      "expected": [
+        1,
+        "two",
+        true
+      ]
+    },
+    {
+      "name": "const_string",
+      "tool": "case_17_const_string",
+      "prompt": "调用 case_17_const_string，value 为 abc。",
+      "raw": "abc",
+      "expected": "abc"
+    },
+    {
+      "name": "anyof_object_properties",
+      "tool": "case_18_anyof_object_properties",
+      "prompt": "调用 case_18_anyof_object_properties，value 为 {\"count\":\"42\"}。",
+      "raw": {
+        "count": "42"
+      },
+      "expected": {
+        "count": 42
+      }
+    },
+    {
+      "name": "oneof_array_items",
+      "tool": "case_19_oneof_array_items",
+      "prompt": "调用 case_19_oneof_array_items，value 为 [\"42\",\"5\"]。",
+      "raw": [
+        "42",
+        "5"
+      ],
+      "expected": [
+        42,
+        5
+      ]
+    },
+    {
+      "name": "allof_object_properties",
+      "tool": "case_20_allof_object_properties",
+      "prompt": "调用 case_20_allof_object_properties，value 为 {\"count\":\"42\",\"name\":\"abc\"}。",
+      "raw": {
+        "count": "42",
+        "name": "abc"
+      },
+      "expected": {
+        "count": 42,
+        "name": "abc"
+      }
+    },
+    {
+      "name": "allof_integer",
+      "tool": "case_21_allof_integer",
+      "prompt": "调用 case_21_allof_integer，value 为 42。",
+      "raw": "42",
+      "expected": 42
+    },
+    {
+      "name": "prefix_items_items_non_overlap",
+      "tool": "case_22_prefix_items_items_non_overlap",
+      "prompt": "调用 case_22_prefix_items_items_non_overlap，value 为 [\"42\",\"7\",\"8\"]。",
+      "raw": [
+        "42",
+        "7",
+        "8"
+      ],
+      "expected": [
+        "42",
+        7,
+        8
+      ]
+    },
+    {
+      "name": "root_properties_with_anyof",
+      "tool": "case_23_root_properties_with_anyof",
+      "prompt": "调用 case_23_root_properties_with_anyof，value 为 {\"root_count\":\"1\",\"branch_count\":\"2\"}。",
+      "raw": {
+        "root_count": "1",
+        "branch_count": "2"
+      },
+      "expected": {
+        "root_count": 1,
+        "branch_count": 2
+      }
+    },
+    {
+      "name": "null_uppercase",
+      "tool": "case_24_null_uppercase",
+      "prompt": "调用 case_24_null_uppercase，value 为 NULL。",
+      "raw": "NULL",
+      "expected": null
+    },
+    {
+      "name": "untyped_properties",
+      "tool": "case_25_untyped_properties",
+      "prompt": "调用 case_25_untyped_properties，value 为 {\"count\":\"42\"}。",
+      "raw": {
+        "count": "42"
+      },
+      "expected": {
+        "count": 42
+      }
+    },
+    {
+      "name": "prefix_items_without_type",
+      "tool": "case_26_prefix_items_without_type",
+      "prompt": "调用 case_26_prefix_items_without_type，value 为 [\"42\"]。",
+      "raw": [
+        "42"
+      ],
+      "expected": [
+        42
+      ]
+    },
+    {
+      "name": "properties_plus_additional",
+      "tool": "case_27_properties_plus_additional",
+      "prompt": "调用 case_27_properties_plus_additional，value 为 {\"id\":\"123\",\"extra\":\"7\"}。",
+      "raw": {
+        "id": "123",
+        "extra": "7"
+      },
+      "expected": {
+        "id": "123",
+        "extra": 7
+      }
+    },
+    {
+      "name": "nested_allof_in_property",
+      "tool": "case_28_nested_allof_in_property",
+      "prompt": "调用 case_28_nested_allof_in_property，value 为 {\"count\":\"42\",\"name\":\"abc\"}。",
+      "raw": {
+        "count": "42",
+        "name": "abc"
+      },
+      "expected": {
+        "count": 42,
+        "name": "abc"
+      }
+    }
+  ]
+}
