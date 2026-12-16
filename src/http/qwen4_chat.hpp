@@ -121,6 +121,11 @@ ParsedAssistantOutput safe_parse_assistant_output(
     const std::vector<int32_t>& token_ids,
     const Qwen4Tokenizer& tok);
 
+// Coerce parsed tool-call argument scalars according to the request tool schemas.
+// This restores string/integer/number/boolean intent that XML tool-call parsing
+// cannot infer on its own (for example a string ID written as 900000030).
+void normalize_tool_call_argument_types(ParsedAssistantOutput& out, const ojson& tools);
+
 // Parse a single <tool_call>...<function=...>...</function></tool_call> block (for streaming).
 std::vector<ParsedToolCall> parse_tool_calls_from_text(std::string_view text);
 
