@@ -25,11 +25,13 @@ struct LtManager {
     size_t           ws_bytes     = 64ull << 20;
     size_t           ws_alt_bytes = 32ull << 20;
     bool             tuning_phase = false;
+#ifdef MUSE_BLACKWELL_TARGET
     cublasLtMatmulDesc_t nvfp4_desc = nullptr;
-    std::unordered_map<uint64_t, LtPlan> bf16_plans;
     std::unordered_map<uint64_t, LtPlan> nvfp4_plans;
-    std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> bf16_bucket_algos;
     std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> nvfp4_bucket_algos;
+#endif
+    std::unordered_map<uint64_t, LtPlan> bf16_plans;
+    std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> bf16_bucket_algos;
 
     static inline int bucket_m(int M) {
         if (M <= 16)   return 16;
@@ -45,6 +47,7 @@ struct LtManager {
         CUBLAS_CHECK(cublasLtCreate(&handle));
         CUDA_CHECK(cudaMalloc(&ws, ws_bytes));
         CUDA_CHECK(cudaMalloc(&ws_alt, ws_alt_bytes));
+#ifdef MUSE_BLACKWELL_TARGET
         CUBLAS_CHECK(cublasLtMatmulDescCreate(&nvfp4_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
         cublasLtMatmulMatrixScale_t smode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
@@ -55,17 +58,20 @@ struct LtManager {
         CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(nvfp4_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof(smode)));
         CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(nvfp4_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy, sizeof(dummy)));
         CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(nvfp4_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy, sizeof(dummy)));
+#endif
     }
 
     ~LtManager() {
+#ifdef MUSE_BLACKWELL_TARGET
         if (nvfp4_desc) cublasLtMatmulDescDestroy(nvfp4_desc);
-        for (auto& kv : bf16_plans) {
-            if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
+        for (auto& kv : nvfp4_plans) {
             if (kv.second.A)    cublasLtMatrixLayoutDestroy(kv.second.A);
             if (kv.second.B)    cublasLtMatrixLayoutDestroy(kv.second.B);
             if (kv.second.C)    cublasLtMatrixLayoutDestroy(kv.second.C);
         }
-        for (auto& kv : nvfp4_plans) {
+#endif
+        for (auto& kv : bf16_plans) {
+            if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
             if (kv.second.A)    cublasLtMatrixLayoutDestroy(kv.second.A);
             if (kv.second.B)    cublasLtMatrixLayoutDestroy(kv.second.B);
             if (kv.second.C)    cublasLtMatrixLayoutDestroy(kv.second.C);
@@ -163,6 +169,7 @@ struct LtManager {
         return bf16_plans.emplace(k, p).first->second;
     }
 
+#ifdef MUSE_BLACKWELL_TARGET
     LtPlan& get_nvfp4_plan(int M_pad, int N, int K,
                            const uint8_t* W_c, const uint8_t* W_s,
                            const uint8_t* X_c, const uint8_t* X_s,
@@ -244,6 +251,7 @@ struct LtManager {
         }
         return nvfp4_plans.emplace(k, p).first->second;
     }
+#endif
 };
 
 LtManager& lt_mgr() {
@@ -267,6 +275,7 @@ void lt_bf16_gemm(const __nv_bfloat16* W, const __nv_bfloat16* X, __nv_bfloat16*
         &p.algo, wptr, wsize, st));
 }
 
+#ifdef MUSE_BLACKWELL_TARGET
 void lt_nvfp4_gemm(const uint8_t* W_codes, const uint8_t* W_scales_swiz,
                    const uint8_t* X_codes, const uint8_t* X_scales_swiz,
                    __nv_bfloat16* Y, int M_pad, int N, int K, cudaStream_t st) {
@@ -283,6 +292,7 @@ void lt_nvfp4_gemm(const uint8_t* W_codes, const uint8_t* W_scales_swiz,
         Y, p.C, Y, p.C,
         &p.algo, m.ws, m.ws_bytes, st));
 }
+#endif
 
 // ============================================================================
 // 2. NVFP4 Embedding Lookup (+ optional weightless RMSNorm)
@@ -1570,7 +1580,7 @@ k_scale_post_norm_add_pre_norm(const __nv_bfloat16* __restrict__ raw_sub,
     const int t   = blockIdx.x;
     const int tid = threadIdx.x;
     const int n4  = H >> 3; // 832 <= 4 * 256
-    const float sc = row_s[t] * w_s2;
+    const float sc = row_s ? (row_s[t] * w_s2) : w_s2;
     const uint4* sp = reinterpret_cast<const uint4*>(raw_sub + (size_t)t * H);
     uint4*       rp = reinterpret_cast<uint4*>(residual + (size_t)t * H);
     uint4* aux_dp   = (aux_concat_base && aux_tap_idx >= 0 && t >= aux_row_off)
@@ -2240,6 +2250,7 @@ __global__ void k_sigmoid_gate_mul_fused_inplace(__nv_bfloat16* __restrict__ out
 }
 
 // ============================================================================
+#ifdef MUSE_BLACKWELL_TARGET
 // 6a. Native Blackwell sm_110a 5th-Gen tcgen05.mma.cta_group::1.kind::f16
 //     FlashAttention-3/4 + Fused Sigmoid-Gate Epilogue (2 CTAs/SM = 28 CTAs/wave!)
 //     - M_Q = 128 (8 Q-tokens x 16 GQA heads), B_KV = 64 KV tokens
@@ -2994,7 +3005,9 @@ k_target_gqa16_prefill_tc05(const __nv_bfloat16* __restrict__ q,
 }
 
 // ============================================================================
-// 6b. Blackwell sm_110a BF16 Tensor-Core FlashAttention-2 with ldmatrix.x4(.trans)!
+#endif // MUSE_BLACKWELL_TARGET
+
+// 6b. Blackwell/Ampere BF16 Tensor-Core FlashAttention-2 with ldmatrix.x4(.trans)!
 //     - k_target_gqa16_prefill_tc: Prefill (T > 16), 8 Q-tokens/CTA (8 warps x 1 tok/warp!)
 //       -> Q 100% resident in registers (q_reg[8][4]), 2x less KV DRAM,
 //       -> cp.async.cg.shared.global.L2::128B 2-stage double-buffer + ldmatrix + ptx_exp2!
@@ -4674,18 +4687,206 @@ __global__ void k_compact_aux_inplace(__nv_bfloat16* __restrict__ aux_concat,
     }
 }
 
+
+#ifndef MUSE_BLACKWELL_TARGET
+// ============================================================================
+// Ampere sm_80 Deterministic Split-K W4A16 MMA + 2-Stage Register Prefetch
+//   - Keeps 124 SMs fully saturated for narrow/tall matrices (Wdn, o_proj, qkvg)
+//   - Fixed-order Split-K=8 reduction for ALL M<=32 keeps M=1 == M=16 BIT-EXACT!
+// ============================================================================
+template <int M_TILES, int NWARPS>
+__global__ void k_nvfp4_mma_splitk(const uint8_t* __restrict__ codes,
+                                   const uint8_t* __restrict__ scales,
+                                   const __half* __restrict__ X_f16,
+                                   float* __restrict__ partial_f32,
+                                   int M, int N, int K, int k256_per_sk) {
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid  = lane >> 2;
+    const int tid  = lane & 3;
+    const int wr   = (blockIdx.x * NWARPS + wid) * 16;
+    const int sk   = blockIdx.y;
+    const int row0 = wr + gid;
+    const int row1 = row0 + 8;
+    if (wr >= N) return;
+
+    const int n_k256 = K >> 8;
+    const int k_beg  = sk * k256_per_sk;
+    const int k_end  = min(n_k256, k_beg + k256_per_sk);
+    if (k_beg >= k_end) {
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            const int m0 = mt * 8 + tid * 2, m1 = m0 + 1;
+            if (row0 < N && m0 < M) partial_f32[((size_t)sk * M + m0) * N + row0] = 0.0f;
+            if (row0 < N && m1 < M) partial_f32[((size_t)sk * M + m1) * N + row0] = 0.0f;
+            if (row1 < N && m0 < M) partial_f32[((size_t)sk * M + m0) * N + row1] = 0.0f;
+            if (row1 < N && m1 < M) partial_f32[((size_t)sk * M + m1) * N + row1] = 0.0f;
+        }
+        return;
+    }
+
+    const uint8_t* c0  = (row0 < N) ? (codes  + (size_t)row0 * (K >> 1)) : nullptr;
+    const uint8_t* c1  = (row1 < N) ? (codes  + (size_t)row1 * (K >> 1)) : nullptr;
+    const uint8_t* s0p = (row0 < N) ? (scales + (size_t)row0 * (K >> 4)) : nullptr;
+    const uint8_t* s1p = (row1 < N) ? (scales + (size_t)row1 * (K >> 4)) : nullptr;
+
+    const uint4* xm[M_TILES];
+    float d[M_TILES][4];
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        const int mr = mt * 8 + gid;
+        xm[mt] = (mr < M) ? reinterpret_cast<const uint4*>(X_f16 + (size_t)mr * K) : nullptr;
+        d[mt][0] = 0.0f; d[mt][1] = 0.0f; d[mt][2] = 0.0f; d[mt][3] = 0.0f;
+    }
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+    uint32_t w0_cur[8] = {0,0,0,0,0,0,0,0}, w1_cur[8] = {0,0,0,0,0,0,0,0};
+    uint32_t s0_cur = 0, s1_cur = 0;
+    {
+        const int kv = k_beg * 4 + tid;
+        const int kb = kv * 4;
+        if (c0) ld_v8_u32(c0 + (size_t)kv * 32, w0_cur);
+        if (c1) ld_v8_u32(c1 + (size_t)kv * 32, w1_cur);
+        s0_cur = s0p ? __ldg(reinterpret_cast<const uint32_t*>(s0p + kb)) : 0u;
+        s1_cur = s1p ? __ldg(reinterpret_cast<const uint32_t*>(s1p + kb)) : 0u;
+    }
+
+#pragma unroll 1
+    for (int k256 = k_beg; k256 < k_end; ++k256) {
+        uint32_t w0_nxt[8] = {0,0,0,0,0,0,0,0}, w1_nxt[8] = {0,0,0,0,0,0,0,0};
+        uint32_t s0_nxt = 0, s1_nxt = 0;
+        if (k256 + 1 < k_end) {
+            const int kv_n = (k256 + 1) * 4 + tid;
+            const int kb_n = kv_n * 4;
+            if (c0) ld_v8_u32(c0 + (size_t)kv_n * 32, w0_nxt);
+            if (c1) ld_v8_u32(c1 + (size_t)kv_n * 32, w1_nxt);
+            s0_nxt = s0p ? __ldg(reinterpret_cast<const uint32_t*>(s0p + kb_n)) : 0u;
+            s1_nxt = s1p ? __ldg(reinterpret_cast<const uint32_t*>(s1p + kb_n)) : 0u;
+        }
+        const int xo = k256 * 32 + tid * 8;
+        uint32_t sc0_a[4], sc1_a[4];
+        ue4m3x4_to_f16x2_4(s0_cur, sc0_a);
+        ue4m3x4_to_f16x2_4(s1_cur, sc1_a);
+        uint32_t b0[4], b1[4], a[4], a2[4];
+#pragma unroll
+        for (int sb = 0; sb < 4; ++sb) {
+            const uint32_t sc0 = sc0_a[sb];
+            const uint32_t sc1 = sc1_a[sb];
+#pragma unroll
+            for (int sub2 = 0; sub2 < 2; ++sub2) {
+                const int sub = sb * 2 + sub2;
+                e2m1x8_scaled_to_f16x2(w0_cur[sub], sc0, b0);
+                e2m1x8_scaled_to_f16x2(w1_cur[sub], sc1, b1);
+                a[0]=b0[0]; a[1]=b1[0]; a[2]=b0[1]; a[3]=b1[1];
+                a2[0]=b0[2]; a2[1]=b1[2]; a2[2]=b0[3]; a2[3]=b1[3];
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    const uint4 xv = xm[mt] ? __ldg(xm[mt] + xo + sub) : z4;
+                    mma_f16_m16n8k16(d[mt], a,  xv.x, xv.y);
+                    mma_f16_m16n8k16(d[mt], a2, xv.z, xv.w);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { w0_cur[i] = w0_nxt[i]; w1_cur[i] = w1_nxt[i]; }
+        s0_cur = s0_nxt; s1_cur = s1_nxt;
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        const int m0 = mt * 8 + tid * 2 + 0;
+        const int m1 = mt * 8 + tid * 2 + 1;
+        if (row0 < N && m0 < M) partial_f32[((size_t)sk * M + m0) * N + row0] = d[mt][0];
+        if (row0 < N && m1 < M) partial_f32[((size_t)sk * M + m1) * N + row0] = d[mt][1];
+        if (row1 < N && m0 < M) partial_f32[((size_t)sk * M + m0) * N + row1] = d[mt][2];
+        if (row1 < N && m1 < M) partial_f32[((size_t)sk * M + m1) * N + row1] = d[mt][3];
+    }
+}
+
+template <int SK>
+__global__ void k_splitk_bf16_reduce(const float* __restrict__ partial,
+                                     __nv_bfloat16* __restrict__ out,
+                                     float scale2, int M, int N) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m   = blockIdx.y;
+    if (col >= N || m >= M) return;
+    float s = 0.0f;
+#pragma unroll
+    for (int k = 0; k < SK; ++k) s += partial[((size_t)k * M + m) * N + col];
+    out[(size_t)m * N + col] = f32_to_bf16(s * scale2);
+}
+
+template <int SK>
+__global__ void k_splitk_silu_reduce(const float* __restrict__ partial_g,
+                                     const float* __restrict__ partial_u,
+                                     __nv_bfloat16* __restrict__ out,
+                                     float wg_s2, float wu_s2, int M, int N) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m   = blockIdx.y;
+    if (col >= N || m >= M) return;
+    float gv = 0.0f, uv = 0.0f;
+#pragma unroll
+    for (int k = 0; k < SK; ++k) {
+        const size_t idx = ((size_t)k * M + m) * N + col;
+        gv += partial_g[idx];
+        uv += partial_u[idx];
+    }
+    gv *= wg_s2;
+    uv *= wu_s2;
+    const float s = gv / (1.0f + __expf(-gv));
+    out[(size_t)m * N + col] = f32_to_bf16(s * uv);
+}
+
+inline void launch_mma_splitk(const Nvfp4Mat& W, const __half* x_f16, float* partial,
+                              int M, int sk, cudaStream_t st) {
+    const int n_k256 = W.K >> 8;
+    const int k_per  = (n_k256 + sk - 1) / sk;
+    const int nw     = (M == 1) ? 2 : 4;
+    const int rows   = nw * 16;
+    const dim3 gr((W.N + rows - 1) / rows, sk);
+    const int b      = nw * 32;
+    if (M == 1) {
+        k_nvfp4_mma_splitk<1, 2><<<gr, b, 0, st>>>(W.codes, W.scales, x_f16, partial, M, W.N, W.K, k_per);
+    } else if (M <= 8) {
+        k_nvfp4_mma_splitk<1, 4><<<gr, b, 0, st>>>(W.codes, W.scales, x_f16, partial, M, W.N, W.K, k_per);
+    } else if (M <= 16) {
+        k_nvfp4_mma_splitk<2, 4><<<gr, b, 0, st>>>(W.codes, W.scales, x_f16, partial, M, W.N, W.K, k_per);
+    } else {
+        k_nvfp4_mma_splitk<4, 4><<<gr, b, 0, st>>>(W.codes, W.scales, x_f16, partial, M, W.N, W.K, k_per);
+    }
+}
+#endif // !MUSE_BLACKWELL_TARGET
+
 template <bool OUT_F32, bool APPLY_SOFTCAP>
 void dispatch_nvfp4_smallm(const Nvfp4Mat& W, const __nv_bfloat16* X, void* Y, int M,
                            void* scratch, cudaStream_t st) {
     auto* x_f16 = static_cast<__half*>(scratch);
     const int n_u4 = (M * W.K) >> 3;
     k_bf16_to_f16_clamped<<<(n_u4 + 255) / 256, 256, 0, st>>>(X, x_f16, n_u4);
+#ifndef MUSE_BLACKWELL_TARGET
+    // On 124-SM Ampere A100, use deterministic Split-K=8 for ALL M<=32 internal layers (N<=24576, K>=4096)
+    // to saturate all 124 SMs while keeping M=1 == M=16 100% BIT-EXACT!
+    if constexpr (!OUT_F32 && !APPLY_SOFTCAP) {
+        if (M <= 32 && W.N <= 24576 && W.K >= 4096) {
+            constexpr int sk = 8;
+            const size_t x_bytes = (((size_t)M * W.K * 2) + 255ull) & ~255ull;
+            float* partial = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + x_bytes);
+            launch_mma_splitk(W, x_f16, partial, M, sk, st);
+            dim3 rg((W.N + 255) / 256, M);
+            k_splitk_bf16_reduce<sk><<<rg, 256, 0, st>>>(partial, static_cast<__nv_bfloat16*>(Y), W.scale2, M, W.N);
+            return;
+        }
+    }
+#endif
     if (M == 1) {
         const int g4 = (W.N + 63) / 64;
         k_nvfp4_mma_v8<1, OUT_F32, APPLY_SOFTCAP><<<g4, 128, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
     } else if (M <= 48) {
         // Use 8-warp (128 rows/CTA -> 2x less X_f16 traffic) where wave occupancy wins (M <= 16 or large N/K >= 16384)
+        #ifdef MUSE_BLACKWELL_TARGET
         const bool use_8w = (M >= 8) && (M <= 16 || W.N >= 16384 || W.K >= 16384);
+#else
+        const bool use_8w = false;
+#endif
         if (use_8w) {
             const int g8 = (W.N + 127) / 128;
             if (M <= 8)       k_nvfp4_mma_v8_smem<1, 8, OUT_F32, APPLY_SOFTCAP><<<g8, 256, 0, st>>>(W.codes, W.scales, W.scale2, x_f16, Y, M, W.N, W.K);
@@ -4733,6 +4934,7 @@ void profile_mlp_subkernels(const TargetLayerWeights& lw,
                             int T,
                             void* scratch,
                             cudaStream_t st) {
+#ifdef MUSE_BLACKWELL_TARGET
     const int M_pad    = (T <= 64) ? ((T + 15) & ~15) : ((T + 127) & ~127);
     const int M_pad128 = (M_pad + 127) & ~127;
     const int KB_dn    = kInter >> 4;
@@ -4773,6 +4975,10 @@ void profile_mlp_subkernels(const TargetLayerWeights& lw,
            T, t1, t2, t3, t4, t5, t1 + t2 + t3 + t4 + t5, 52.0f * (t1 + t2 + t3 + t4 + t5));
     CUDA_CHECK(cudaEventDestroy(e0));
     CUDA_CHECK(cudaEventDestroy(e1));
+#else
+    (void)lw; (void)next_in; (void)x_nrm; (void)x_res; (void)tmp_gu; (void)T; (void)scratch; (void)st;
+    printf("[MLP M=%d subkernels] skipped (non-Blackwell W4A16 build)\n", T);
+#endif
 }
 
 void nvfp4_embed_lookup(const Nvfp4Mat& emb, const int32_t* d_ids, __nv_bfloat16* d_out,
@@ -4790,6 +4996,7 @@ void nvfp4_linear(const Nvfp4Mat& W, const __nv_bfloat16* X, __nv_bfloat16* Y,
 
     // Exact Meta QAT spec: when use_w4a4_nvfp4==true (Target MLP), run native sm_110a tcgen05 W4A4 NVFP4
     // for ALL M >= 1 (M=1 and M=16 both pad to M_pad=16 -> 100% BIT-EXACT parity + 3x faster M=16!).
+#ifdef MUSE_BLACKWELL_TARGET
     if (use_w4a4_nvfp4 && (W.N % 128 == 0) && (W.K % 64 == 0)) {
         const int M_pad     = (M + 15) & ~15;
         const int M_pad128  = (M_pad + 127) & ~127;
@@ -4828,6 +5035,8 @@ void nvfp4_linear(const Nvfp4Mat& W, const __nv_bfloat16* X, __nv_bfloat16* Y,
         }
     }
 
+#endif
+
     if (M <= 64) {
         dispatch_nvfp4_smallm<false, false>(W, X, Y, M, scratch, st);
         return;
@@ -4841,6 +5050,7 @@ void nvfp4_linear(const Nvfp4Mat& W, const __nv_bfloat16* X, __nv_bfloat16* Y,
         return;
     }
 
+#ifdef MUSE_BLACKWELL_TARGET
     static const bool kUseW4A16Tc05 = []() {
         if (const char* e = std::getenv("MUSE_W4A16_TC05")) return std::atoi(e) != 0;
         return false;
@@ -4861,7 +5071,9 @@ void nvfp4_linear(const Nvfp4Mat& W, const __nv_bfloat16* X, __nv_bfloat16* Y,
         return;
     }
 
-    // Exact W4A16 112-TFLOPS tcgen05 BF16 Tensor Core fallback path:
+#endif
+
+    // Exact W4A16 BF16 Tensor Core fallback path:
     const dim3 dq_blk(64, 4);
     if ((size_t)W.N * W.K * 2 <= scratch_bytes) {
         auto* w_bf16 = static_cast<__nv_bfloat16*>(scratch);
@@ -4889,6 +5101,22 @@ void nvfp4_silu_gate_up(const Nvfp4Mat& Wg, const Nvfp4Mat& Wu,
         auto* x_f16 = static_cast<__half*>(scratch);
         const int n_u4 = (M * Wg.K) >> 3;
         k_bf16_to_f16_clamped<<<(n_u4 + 255) / 256, 256, 0, st>>>(X, x_f16, n_u4);
+#ifndef MUSE_BLACKWELL_TARGET
+        if (Wg.K >= 4096) {
+            constexpr int sk = 8;
+            const size_t x_bytes = (((size_t)M * Wg.K * 2) + 255ull) & ~255ull;
+            const size_t p_bytes = (((size_t)sk * M * Wg.N * 4) + 255ull) & ~255ull;
+            if (x_bytes + 2 * p_bytes <= scratch_bytes) {
+                float* pg = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + x_bytes);
+                float* pu = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + x_bytes + p_bytes);
+                launch_mma_splitk(Wg, x_f16, pg, M, sk, st);
+                launch_mma_splitk(Wu, x_f16, pu, M, sk, st);
+                dim3 rg((Wg.N + 255) / 256, M);
+                k_splitk_silu_reduce<sk><<<rg, 256, 0, st>>>(pg, pu, Y, Wg.scale2, Wu.scale2, M, Wg.N);
+                return;
+            }
+        }
+#endif
         const int g4 = (Wg.N + 63) / 64;
         if (M == 1)       k_nvfp4_mma_silu_gate_up_v8<1><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
         else if (M <= 8)  k_nvfp4_mma_silu_gate_up_smem<1, 4><<<g4, 128, 0, st>>>(Wg.codes, Wg.scales, Wg.scale2, Wu.codes, Wu.scales, Wu.scale2, x_f16, Y, M, Wg.N, Wg.K);
@@ -4928,7 +5156,8 @@ void target_fused_attn_to_mlp_to_next(const __nv_bfloat16* attn_out_proj,
                                       const float* abl_v_attn,
                                       float abl_s_attn,
                                       const float* abl_v_mlp,
-                                      float abl_s_mlp) {
+                                      float abl_s_mlp,
+                                      __nv_bfloat16* m_mid_buf) {
     if (T <= 0) return;
     static const int kMlpSubChunk = []() {
         if (const char* e = std::getenv("MUSE_MLP_SUBCHUNK")) return std::max(128, (std::atoi(e) / 128) * 128);
@@ -4951,10 +5180,12 @@ void target_fused_attn_to_mlp_to_next(const __nv_bfloat16* attn_out_proj,
                 tmp_gu, sub, scratch, scratch_bytes, st,
                 sub_aux, aux_tap_idx, sub_aux_off,
                 abl_u, abl_rank, abl_alpha, d_abl_alpha,
-                abl_v_attn, abl_s_attn, abl_v_mlp, abl_s_mlp);
+                abl_v_attn, abl_s_attn, abl_v_mlp, abl_s_mlp,
+                m_mid_buf ? (m_mid_buf + (size_t)t0 * kInter) : nullptr);
         }
         return;
     }
+#ifdef MUSE_BLACKWELL_TARGET
     // Decode (T<=64) keeps exact M_pad=16/32/48 for 0-bit M=1==M=16==tree parity & speed;
     // Prefill (T>64) pads to 128-multiple so cuBLASLt tcgen05 NVFP4 ALWAYS hits the 128-aligned TMA fast kernel!
     const int M_pad    = (T <= 64) ? ((T + 15) & ~15) : ((T + 127) & ~127);
@@ -4998,6 +5229,46 @@ void target_fused_attn_to_mlp_to_next(const __nv_bfloat16* attn_out_proj,
         y_dn_raw, d_act_s2b, Wdn.scale2, w_post_ffn, residual, w_next_in, next_norm_out,
         kHidden, kPostNormEps, kRmsEps, aux_concat_base, aux_tap_idx, aux_row_off,
         abl_u, abl_rank, abl_alpha, d_abl_alpha, abl_v_mlp, abl_s_mlp);
+
+#else
+    // Ampere / W4A16 path with full OpenUncensored Abliteration + AuxTap + Next-Layer InputNorm fusion!
+    // Workspace layout: if m_mid_buf is provided, use it for [T, kInter] and keep scratch 100% free for GEMMs;
+    // otherwise slice y_dn_raw[T, kHidden] + x_ffn[T, kHidden] + m_mid[T, kInter] from scratch (only T<=512).
+    // Even better: when Wdn/Wgu fit or use tiled scratch, put tiny x_ffn_in + y_dn_raw in tail of tmp_gu!
+    // tmp_gu is [kMaxChunk, 2 * kInter] (312 MiB for kMaxChunk=4096); for sub-chunk T<=512, SwiGLU uses [T, 2*kInter] = 39 MiB,
+    // leaving 270+ MiB untouched, OR when m_mid_buf != nullptr we can use tail of scratch? No, GEMM uses scratch from offset 0!
+    // Wait: during step 1 (norm) and step 4 (norm), GEMM does not touch scratch; during step 2 & 3 (GEMMs), x_ffn_in and y_dn_raw
+    // can live safely at the END of tmp_gu (for T <= 512, tmp_gu[0 .. T*2*kInter) is active; tmp_gu + T*2*kInter is unused when kMaxChunk=4096,
+    // or simply alloc x_ffn and y_dn_raw from scratch when precache is active or above scratch_bytes? Let us keep it 100% safe for any T):
+    const size_t row_bytes = (size_t)T * kHidden * 2;
+    const size_t mid_bytes = (size_t)T * kInter * 2;
+    // Place x_ffn and y_dn_raw at the END of scratch and pass reduced scratch_bytes to GEMM calls!
+    const size_t reserve = 2 * ((row_bytes + 255ull) & ~255ull) + (m_mid_buf ? 0ull : ((mid_bytes + 255ull) & ~255ull));
+    const size_t gemm_sb = (scratch_bytes > reserve) ? (scratch_bytes - reserve) : 0ull;
+    uint8_t* tail = static_cast<uint8_t*>(scratch) + gemm_sb;
+    __nv_bfloat16* x_ffn    = reinterpret_cast<__nv_bfloat16*>(tail);
+    __nv_bfloat16* y_dn_raw = reinterpret_cast<__nv_bfloat16*>(tail + ((row_bytes + 255ull) & ~255ull));
+    __nv_bfloat16* m_mid    = m_mid_buf ? m_mid_buf
+        : reinterpret_cast<__nv_bfloat16*>(tail + 2 * ((row_bytes + 255ull) & ~255ull));
+
+    // 1) Pre-PostNorm Ablation (abl_v_attn) + PostAttnNorm + Residual + PreFFNNorm -> x_ffn
+    k_scale_post_norm_add_pre_norm<<<T, 256, 0, st>>>(
+        attn_out_proj, nullptr, 1.0f, w_post_attn, residual, w_pre_ffn, x_ffn,
+        kHidden, kPostNormEps, kRmsEps, nullptr, -1, 0,
+        nullptr, 0, abl_alpha, d_abl_alpha, abl_v_attn, abl_s_attn);
+
+    // 2) W4A16 SwiGLU Gate+Up -> m_mid
+    nvfp4_silu_gate_up_fused(Wgu, x_ffn, m_mid, tmp_gu, T, scratch, gemm_sb, false, st);
+
+    // 3) W4A16 MLP Down -> y_dn_raw
+    nvfp4_linear(Wdn, m_mid, y_dn_raw, T, scratch, gemm_sb, false, st);
+
+    // 4) Pre-PostNorm Ablation (abl_v_mlp) + PostFFNNorm + Residual + AuxTap + Residual Ablation (abl_u) + Next InputNorm!
+    k_scale_post_norm_add_pre_norm<<<T, 256, 0, st>>>(
+        y_dn_raw, nullptr, 1.0f, w_post_ffn, residual, w_next_in, next_norm_out,
+        kHidden, kPostNormEps, kRmsEps, aux_concat_base, aux_tap_idx, aux_row_off,
+        abl_u, abl_rank, abl_alpha, d_abl_alpha, abl_v_mlp, abl_s_mlp);
+#endif
 }
 
 void nvfp4_silu_gate_up_fused(const Nvfp4Mat& Wgu,
@@ -5007,6 +5278,7 @@ void nvfp4_silu_gate_up_fused(const Nvfp4Mat& Wgu,
                               bool use_w4a4_nvfp4, cudaStream_t st) {
     if (M <= 0) return;
     const int N_half = Wgu.N >> 1;
+#ifdef MUSE_BLACKWELL_TARGET
     if (use_w4a4_nvfp4 && (Wgu.N % 128 == 0) && (Wgu.K % 64 == 0) && tmp_gu) {
         const int M_pad    = (M + 15) & ~15;
         const int M_pad128 = (M_pad + 127) & ~127;
@@ -5042,7 +5314,8 @@ void nvfp4_silu_gate_up_fused(const Nvfp4Mat& Wgu,
             return;
         }
     }
-    // W4A16 diagnostic fallback: view fused Wgu as Gate [0..N_half) and Up [N_half..2*N_half)
+#endif
+    // W4A16 fallback: view fused Wgu as Gate [0..N_half) and Up [N_half..2*N_half)
     Nvfp4Mat Wg{}, Wu{};
     Wg.codes  = Wgu.codes;
     Wg.scales = Wgu.scales;
@@ -5095,6 +5368,12 @@ void bf16_linear(const __nv_bfloat16* W, const __nv_bfloat16* X, __nv_bfloat16* 
                  int M, int N, int K, cudaStream_t st) {
     if (M <= 0) return;
     lt_bf16_gemm(W, X, Y, M, N, K, st);
+}
+
+void bf16_linear_alpha(const __nv_bfloat16* W, const __nv_bfloat16* X, __nv_bfloat16* Y,
+                       int M, int N, int K, float alpha, cudaStream_t st) {
+    if (M <= 0) return;
+    lt_bf16_gemm(W, X, Y, M, N, K, st, -1, alpha);
 }
 
 void rmsnorm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y,
@@ -5151,6 +5430,7 @@ void target_gqa_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_cache,
             return true;
         }();
         dim3 gr((T + 7) / 8, kKVHeads);
+#ifdef MUSE_BLACKWELL_TARGET
         if (use_tc05) {
             static bool attr_set = false;
             if (!attr_set) {
@@ -5166,6 +5446,11 @@ void target_gqa_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_cache,
             k_target_gqa16_prefill_tc<<<gr, 256, 0, st>>>(q, k_cache, v_cache, out, T, pos_start, cap, is_full);
             if (qkvg_gate_in) sigmoid_gate_mul_fused_inplace(out, qkvg_gate_in, T, st);
         }
+#else
+        (void)use_tc05;
+        k_target_gqa16_prefill_tc<<<gr, 256, 0, st>>>(q, k_cache, v_cache, out, T, pos_start, cap, is_full);
+        if (qkvg_gate_in) sigmoid_gate_mul_fused_inplace(out, qkvg_gate_in, T, st);
+#endif
         return;
     }
     // Decode & Tree Verify (T=1..48): 8-warp wins at T=9..16 (4.73->4.15ms), 4-warp wins at T<=8 and T=32/48 (2 CTAs/SM)!

@@ -74,7 +74,8 @@ inline std::string trim_ascii(std::string_view sv) {
     return std::string(sv.substr(b, e - b));
 }
 
-inline std::string extract_text_content(const nlohmann::json& content) {
+inline std::string extract_text_content(const nlohmann::json& content,
+                                        std::vector<nlohmann::json>* out_images = nullptr) {
     if (content.is_string()) return content.get<std::string>();
     if (content.is_array()) {
         std::string out;
@@ -83,6 +84,7 @@ inline std::string extract_text_content(const nlohmann::json& content) {
             std::string pt = part.value("type", "");
             if (pt == "image" || pt == "input_image" || pt == "image_url") {
                 out += "<|patch|>";
+                if (out_images) out_images->push_back(part);
             } else if (pt == "video" || pt == "input_video" || pt == "video_url") {
                 out += "<|video|>";
             } else if (pt == "text" || pt == "input_text" || pt == "output_text") {
@@ -96,9 +98,10 @@ inline std::string extract_text_content(const nlohmann::json& content) {
     return "";
 }
 
-inline std::string render_content_escaped(const nlohmann::json& content) {
+inline std::string render_content_escaped(const nlohmann::json& content,
+                                          std::vector<nlohmann::json>* out_images = nullptr) {
     if (content.is_string()) return esc_ctrl(content.get<std::string>());
-    return extract_text_content(content);
+    return extract_text_content(content, out_images);
 }
 
 inline std::string to_lower_ascii(std::string s) {
@@ -307,6 +310,7 @@ inline std::string render_muse_chat_prompt(const nlohmann::json& messages,
                                            const std::string& reasoning_effort,
                                            const nlohmann::json& tools,
                                            const nlohmann::json& response_format,
+                                           std::vector<nlohmann::json>* out_images,
                                            const std::string& current_date = "2026-12-19") {
     std::string eff = to_lower_ascii(reasoning_effort);
     int strength = 8;
@@ -317,11 +321,13 @@ inline std::string render_muse_chat_prompt(const nlohmann::json& messages,
     else                                                                  strength = 8; // default low
 
     std::string user_sys;
+    std::vector<nlohmann::json> sys_imgs;
     size_t start_idx = 0;
     if (messages.is_array() && !messages.empty() && messages[0].is_object()) {
         std::string r0 = messages[0].value("role", "");
         if (r0 == "system" || r0 == "developer") {
-            user_sys = render_content_escaped(messages[0].value("content", nlohmann::json("")));
+            user_sys = render_content_escaped(messages[0].value("content", nlohmann::json("")),
+                                              out_images ? &sys_imgs : nullptr);
             user_sys = replace_all(user_sys, "Reasoning effort", "Reasoning strength");
             user_sys = replace_all(user_sys, "Reasoning Effort", "Reasoning Strength");
             user_sys = replace_all(user_sys, "reasoning effort", "reasoning strength");
@@ -336,7 +342,10 @@ inline std::string render_muse_chat_prompt(const nlohmann::json& messages,
     if (!current_date.empty()) {
         sys_parts.push_back("Current date: " + current_date + ".");
     }
-    if (!user_sys.empty()) sys_parts.push_back(user_sys);
+    if (!user_sys.empty()) {
+        sys_parts.push_back(user_sys);
+        if (out_images) out_images->insert(out_images->end(), sys_imgs.begin(), sys_imgs.end());
+    }
     const bool has_tools = tools.is_array() && !tools.empty();
     if (has_tools) {
         sys_parts.push_back(render_tool_defs(tools));
@@ -388,13 +397,24 @@ inline std::string render_muse_chat_prompt(const nlohmann::json& messages,
                                         ? messages[i + 1].value("role", "")
                                         : "";
             std::string end_token = (!next_role.empty() && next_role == role) ? "<|eom|>" : "<|eot|>";
-            std::string body = m.contains("content") ? render_content_escaped(m["content"]) : "";
+            std::vector<nlohmann::json> body_imgs;
+            std::string body = m.contains("content")
+                ? render_content_escaped(m["content"], out_images ? &body_imgs : nullptr)
+                : "";
+            auto append_body_imgs = [&]() {
+                if (out_images && !body_imgs.empty()) {
+                    out_images->insert(out_images->end(), body_imgs.begin(), body_imgs.end());
+                }
+            };
 
             if (role == "system" || role == "developer") {
+                append_body_imgs();
                 prompt += "<|start|>" + role + "<|message|>" + body + "<|eot|>";
             } else if (role == "user") {
+                append_body_imgs();
                 prompt += "<|start|>user<|message|>" + body + "<|eot|>";
             } else if (role == "tool") {
+                append_body_imgs();
                 std::string tname = m.value("name", "");
                 if (tname.empty()) {
                     std::string tcid = m.value("tool_call_id", "");
@@ -418,6 +438,7 @@ inline std::string render_muse_chat_prompt(const nlohmann::json& messages,
                 const bool has_tcs = m.contains("tool_calls") && m["tool_calls"].is_array() && !m["tool_calls"].empty();
                 if (has_tcs) {
                     if (!body.empty()) {
+                        append_body_imgs();
                         prompt += "<|start|>assistant to=commentary<|message|>" + body + "<|eom|>";
                     }
                     const auto& tcs = m["tool_calls"];
@@ -433,6 +454,7 @@ inline std::string render_muse_chat_prompt(const nlohmann::json& messages,
                                   render_atem_call(tc) + ((k + 1 == tcs.size()) ? end_token : "<|eom|>");
                     }
                 } else if (!body.empty() || rc.empty()) {
+                    if (!body.empty()) append_body_imgs();
                     std::string recipient = m.value("recipient", "user");
                     if (recipient.empty()) recipient = "user";
                     bool end_turn = (recipient == "user")
@@ -450,12 +472,20 @@ inline std::string render_muse_chat_prompt(const nlohmann::json& messages,
     return prompt;
 }
 
-// Backward-compatible 3-arg overload
+// Backward-compatible overloads
+inline std::string render_muse_chat_prompt(const nlohmann::json& messages,
+                                           const std::string& reasoning_effort,
+                                           const nlohmann::json& tools,
+                                           const nlohmann::json& response_format,
+                                           const std::string& current_date = "2026-12-19") {
+    return render_muse_chat_prompt(messages, reasoning_effort, tools, response_format, nullptr, current_date);
+}
+
 inline std::string render_muse_chat_prompt(const nlohmann::json& messages,
                                            const std::string& reasoning_effort = "low",
                                            const std::string& current_date = "2026-12-19") {
     return render_muse_chat_prompt(messages, reasoning_effort, nlohmann::json::array(),
-                                   nlohmann::json::object(), current_date);
+                                   nlohmann::json::object(), nullptr, current_date);
 }
 
 // Schema map: tool_name -> (param_name -> json schema type string)

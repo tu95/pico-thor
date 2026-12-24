@@ -4,7 +4,7 @@
 > Read this entire file once, identify which deployment track the user asked for:
 > - **Track A1 — Single-Thor `Qwen4-35B-A3B-NVFP4`** (`1× Thor`, `build/pico-qwen4`, `qwen4.service`, `4×`–`6×262K` + 27L Vision + Web UI)
 > - **Track A2 — Dual-Thor `PP=2` `Qwen4-35B-A3B-NVFP4`** (`2× Thor` over `2.5GbE / 5GbE / 10GbE`, `build/pico-qwen4`, `qwen4-pp1.service` on Node 1 + `qwen4.service` on Node 2, Wave-C2 Zero-Copy `14,518 tok/s` Prefill + `8×262K` + Vision + Web UI)
-> - **Track B — Single-Thor `Muse-Glimmer-1.5-30B-NVFP4`** (`1× Thor`, `build/pico-muse`, `muse.service`, `1×1M` 100% BF16 KV + Zero-LoRA Orthogonal Abliteration)
+> - **Track B — Single-Thor `Muse-Glimmer-1.5-30B-NVFP4`** (`1× Thor`, `build/pico-muse`, `muse.service`, `1×1M` 100% BF16 KV + Zero-LoRA Orthogonal Abliteration + native `50L ViT-G/14` Vision)
 >
 > Execute **Steps 1 → 6** autonomously in order. Every command works even on a **brand-new stock CUDA 12.x DRIVE OS Thor car unit with NO `nvcc`, NO `g++`, NO `curl`, and NO Python runtime dependencies** (Release `v0.12.0` bundles user-space CUDA 13.5.1 + cuBLAS 13.11 + prebuilt `aarch64` `sm_110a` binaries for **BOTH** `build/pico-qwen4` and `build/pico-muse`!).
 
@@ -22,7 +22,7 @@ Every URL below is live-verified (`HTTP 200`). **CRITICAL**: Always unset proxy 
 | **DFlash2-Agent Drafter (v3, 80 BF16 tensors)** | **Recommended** (`+115%` Agent speed) | **Required on Node 2 ONLY** *(Stage 1 skips drafter)* | `~754 MB` disk | [`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)<br>*(fallback: [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))* | `https://hf-mirror.com/dari-ai/Qwen4-35B-A3B-DFlash2-Agent` | `--dflash2` / `PICO_DFLASH2_DIR` |
 | **Uncensored Abliteration LoRA (Rank-2 Orthogonal)** | **Optional** | **Optional** *(if enabled, pass on **BOTH** Node 1 & Node 2)* | `138 MB` disk / **`416 KiB` VRAM** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA) | `https://hf-mirror.com/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA` | `--lora` / `PICO_LORA_DIR` |
 
-### Track B — `Muse-Glimmer-1.5-30B` (`build/pico-muse` — Single-Thor `1M` 100% BF16 KV)
+### Track B — `Muse-Glimmer-1.5-30B` (`build/pico-muse` — Single-Thor `1M` 100% BF16 KV + native `50L ViT-G/14` Vision)
 
 | Component | Required? | Size / VRAM | Hugging Face Repo ID & Direct URL | `hf-mirror.com` URL | CLI Flag / Env Var |
 | :--- | :---: | :---: | :--- | :--- | :--- |
@@ -129,6 +129,17 @@ print("Downloaded:", dst, os.path.getsize(dst), "bytes")
 PY
 ```
 
+### Track B Vision Self-Test (after build or binary swap)
+
+If you built `pico-muse` from source (or swapped in a freshly built binary), verify the native `50L ViT-G/14` vision path before serving images:
+
+```bash
+./build/pico-muse --test-vision        # ViT kernel self-test, no model weights needed
+./build/pico-muse --model <MODEL_DIR> --test-vision   # full vision load + encode self-test
+```
+
+`/health` reports `"vision": true` once vision weights are loaded. Image inputs are accepted via OpenAI `image_url` and Anthropic `image` blocks; see [`docs/MUSE-VISION.md`](docs/MUSE-VISION.md) for the full pipeline description and measured throughput.
+
 ---
 
 ## 4. Configure HugePages & Install Persistent `systemd` Service(s)
@@ -195,7 +206,7 @@ PICO_PORT=8000 \
 
 ---
 
-### Track B Launch — Single-Thor `Muse-Glimmer-1.5-30B` (`muse.service`, `1×1M` 100% BF16 KV)
+### Track B Launch — Single-Thor `Muse-Glimmer-1.5-30B` (`muse.service`, `1×1M` 100% BF16 KV + Vision)
 
 | Tier | `PICO_MAX_CONTEXT` | `PICO_HUGEPAGES` (`2 MiB`/page) | GPU Carveout | 100% BF16 KV Pool | BF16 Prefill Cache | Total GPU Used | GPU Free |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -258,9 +269,9 @@ wire_api = "chat"
         },
         {
           "id": "muse-glimmer-1.5-30b",
-          "name": "Muse Glimmer 1.5 30B (Thor 1M BF16)",
+          "name": "Muse Glimmer 1.5 30B (Thor 1M BF16 + Vision)",
           "reasoning": true,
-          "input": ["text"],
+          "input": ["text", "image"],
           "contextWindow": 1048576,
           "maxTokens": 32768
         }

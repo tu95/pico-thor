@@ -14,7 +14,7 @@ A scratch-built pure CUDA C++20 / PTX inference runtime and production HTTP/SSE 
 1. **`Qwen4-35B-A3B-NVFP4` — Single-Thor Standalone & Dual-Thor `PP=2` Pipeline Parallel (Unified Binary `build/pico-qwen4`)**:
    - **Single-Thor Mode (`1× Thor` · `./serve-qwen4.sh`)**: Runs the full `256E top-8` MoE (`3B` active) + `QSA` sparse attention + `GDN` linear attention + `HC4` hyper-connections + **native BF16 27L ViT Multimodal Vision** + `DFlash2-Agent + Pairwise-DDTree + Online Suffix Automaton` on a single board (`4×`–`6×262K` continuous batching, optional `OpenUncensored` rank-2 orthogonal LoRA in `416 KiB` VRAM, built-in GPU Web Console & Benchmark UI).
    - **Dual-Thor `PP=2` Mode (`2× Thor` · `./serve-qwen4-pp.sh` over `2.5GbE / 5GbE / 10GbE`)**: Splits the 40 layers symmetrically across **Node 1 (`Stage 1 Worker`: L0..20 + PLE)** and **Node 2 (`Stage 2 Head`: L21..39 + 27L ViT + DFlash2-Agent + HTTP/WebUI `:8000`)** with `5+5` QSA KV pools, effortlessly hosting **`8 × 262,144` (`2.1M` total KV pool)** with `~12+ GiB` free VRAM per board. Powered by **Wave-C2 Unified-Memory `MSG_ZEROCOPY` + GPU-Fused 0-Bit Lossless Wire Codec** (`0.0 ms` CPU overhead, `-24.6%` wire bytes, startup `65,536`-pattern BF16 `memcmp == 0` self-test), reaching **`14,518.2 tok/s` `128K` cold prefill (`8.77s` for `128K`, `97.3%` of the 14-SM physical ceiling)**, **`167.2 tok/s`** solo `B=1` decode, and **`513.5 tok/s`** 4-way concurrent decode!
-2. **`Muse-Glimmer-1.5-30B-NVFP4` — Single-Thor `1M` Context (`build/pico-muse` · `./serve-muse.sh`)**: Meta's 52-layer 30B Dense model (`39` SWA-2048 + `13` Full GQA-16 + Sandwich RMSNorm + Gated Attention) + **`1M (1,048,576)` 100% BF16 KV Cache** + `Wave-5b tcgen05` Prefill (`o_proj` reaches **`99.44%`** of silicon BF16 peak) + `5L DFlash-2 + 0-Bit Pairwise-DDTree + Online Suffix Automaton` + **LoRA-free fused `OpenUncensored` 52-layer pre-postnorm orthogonal abliteration (`abliteration_edit.safetensors`)** + native `<atem:function_calls>` parallel tool calling.
+2. **`Muse-Glimmer-1.5-30B-NVFP4` — Single-Thor `1M` Context (`build/pico-muse` · `./serve-muse.sh`)**: Meta's 52-layer 30B Dense model (`39` SWA-2048 + `13` Full GQA-16 + Sandwich RMSNorm + Gated Attention) + **`1M (1,048,576)` 100% BF16 KV Cache** + `Wave-5b tcgen05` Prefill (`o_proj` reaches **`99.44%`** of silicon BF16 peak) + `5L DFlash-2 + 0-Bit Pairwise-DDTree + Online Suffix Automaton` + **LoRA-free fused `OpenUncensored` 52-layer pre-postnorm orthogonal abliteration (`abliteration_edit.safetensors`)** + native `<atem:function_calls>` parallel tool calling + **native `50L ViT-G/14` multimodal vision** (the official weights ship `1,159` vision tensors `~1.61 GiB`; MXFP8+NVFP4 mixed-precision loading, `2×2` Pixel Shuffle, `content_hash`-keyed image/text prefix-cache isolation, OpenAI `image_url` / Anthropic `image` ingestion) + **Ampere `sm_80`/`sm_86` (A100 80GB / RTX 3090) source-level port** (single source tree, `#ifdef MUSE_BLACKWELL_TARGET` compile-time split, zero-LUT bit-exact dequantization + deterministic `Split-K=8`, bare decode `40.23 → 52.19+ tok/s`). Full details: [`docs/MUSE-VISION.md`](docs/MUSE-VISION.md).
 
 > **Zero-Precision-Loss Guarantee**: Every mode (Single-Thor and Dual-Thor `PP=2` inter-node wire transport) strictly preserves **100% native `NVFP4` weight precision with zero lossy re-quantization, zero low-rank truncation, and `100% BIT-EXACT` (`0.000000`) greedy parity**. Release `v0.12.0` bundles **prebuilt `sm_110a` binaries (`pico-qwen4` + `pico-muse`) + user-space CUDA 13.5.1 runtime** for zero-compile setup even on stock CUDA 12.x units, serving native **OpenAI `/v1/chat/completions`** and **Anthropic Claude Code `/v1/messages`** endpoints out of the box.
 
@@ -330,9 +330,9 @@ wire_api = "chat"
         },
         {
           "id": "muse-glimmer-1.5-30b",
-          "name": "Muse Glimmer 1.5 30B (Thor 1M BF16)",
+          "name": "Muse Glimmer 1.5 30B (Thor 1M BF16 + Vision)",
           "reasoning": true,
-          "input": ["text"],
+          "input": ["text", "image"],
           "contextWindow": 1048576,
           "maxTokens": 32768
         }
@@ -403,12 +403,15 @@ Open `http://<thor-ip>:8000/` in your browser (served directly by `pico-qwen4` i
 
 `pico-muse` (`muse/`) fits a true **`1M (1,048,576)` 100% BF16 KV pool in `13.19 GiB`** alongside an `8.79 GiB` memoized BF16 prefill cache (`o_proj` hits **`109.05 TFLOPS` = `99.44%` of silicon BF16 peak**), `0-Bit Pairwise-DDTree + SAM`, and inline `OpenUncensored` `abliteration_edit.safetensors` (`2.64 MiB` VRAM, `99%→5%` refusals, `MMLU 87.7%` 0-loss).
 
+> **Added by this PR**: native `50L ViT-G/14` multimodal vision (the official weights ship `1,159` vision tensors `~1.61 GiB`; previously text-only) + Ampere `sm_80`/`sm_86` (A100 80GB / RTX 3090) source-level port. Measured image OCR decode: Thor `89–131.8 tok/s`, A100 `170.05 tok/s`; Ampere bare decode `40.23 → 52.19+ tok/s` (`+31.3%`, deterministic `Split-K=8`). Full technical details and side-by-side benchmarks: [`docs/MUSE-VISION.md`](docs/MUSE-VISION.md).
+
 | Workload (30B Dense · 14-SM Thor · `100% BIT-EXACT`) | Baseline / Bare `M=1` | **`pico-muse` Measured** | Highlights |
 | :--- | ---: | ---: | :--- |
 | **Cold Prefill `1K / 4K / 16K / 32K / 64K`** | `2,010 → 1,847 tok/s` | **`3,668 / 3,224 / 3,060 / 2,730 / 2,207 tok/s`** | **`+60% ~ +82.5%`**, `7/7` Needles HIT |
 | **Code Gen / C++ Dijkstra / Prose (`DDTree + SAM`)** | `16.24 tok/s` (`96.2%` BW) | **`53.33 – 63.30`** / **`62.45`** / **`38.17 tok/s`** | **`2.35× – 3.90×`** lossless speedup |
 | **Structured JSON Schema / Deep Reasoning `high`** | `16.24 tok/s` | **`111.45 tok/s`** (`AL 9.38`) / **`79.63 tok/s`** (`AL 6.64`) | **`4.90× – 6.86×`** lossless speedup |
 | **Agent Parallel Tool Streams (Claude / Codex / Pi)** | `16.24 tok/s` | **`135.6 – 165.2 tok/s`** (`AL 11.0 – 12.7`) | **`8.3× – 10.0×`**, `158K` session verified |
+| **Multimodal image OCR / recognition (new `50L ViT-G/14` in this PR)** | — (text-only before) | **`89 – 131.8 tok/s`** (Thor) / **`170.05 tok/s`** (A100 `sm_80`) | Native vision, `content_hash`-keyed image/text prefix-cache isolation |
 
 ---
 
@@ -441,7 +444,7 @@ pico-thor/
 ├── install_service.sh         # systemd installer (--qwen4 / --qwen4-pp1 / --qwen4-pp2 / --muse, mutual-exclusion safe)
 ├── ensure_hugepages.sh        # DRIVE OS HugePages & partition-cleaner guard script
 ├── src/                       # Engine 1: Qwen4-35B-A3B (includes pp_wire.hpp / pp_pipeline.cu Wave-C2 PP=2 runtime)
-├── muse/                      # Engine 2: Muse-Glimmer-1.5-30B + DFlash-2 + 1M BF16 KV + Dual APIs
+├── muse/                      # Engine 2: Muse-Glimmer-1.5-30B + DFlash-2 + 1M BF16 KV + native 50L ViT-G/14 vision + Ampere sm_80/86 port + Dual APIs
 ├── web/                       # Built-in zero-build GPU dashboard, /api-monitor & benchmark UI
 ├── scripts/                   # setup_cuda13_thor.sh (v0.12.0 zero-compile installer), tune_pp2_network.sh, thor_bench.py
 └── tests/                     # test_loader / test_antiloop / test_spec_tree / test_muse / test_sglang_api.py

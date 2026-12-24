@@ -87,6 +87,8 @@ bool MuseEngine::init(const std::string& model_dir,
     if (!draft_dir.empty()) {
         if (!weights_.load_dflash(draft_dir, err)) return false;
     }
+    if (!weights_.load_vision(model_dir, err)) return false;
+    if (!vision_enc_.init(weights_.vis, err)) return false;
 
     // Allocate KV caches (100% BF16 zero-loss!)
     const size_t swa_bytes  = (size_t)kSwaLayers  * kSwaRingCap * kKVHeads * kHeadDim * 2;
@@ -202,18 +204,37 @@ bool MuseEngine::init(const std::string& model_dir,
                     cache_one(weights_.df.layers[l].kv_proj);
                 }
             }
+#ifndef MUSE_BLACKWELL_TARGET
+            // On 80G A100 (no native W4A4), opportunistically cache mlp_down (~12.9 GiB) and mlp_gu (~25.7 GiB)
+            // in BF16 for 0.000 ms prefill dequantization overhead when free VRAM >= need + 4 GiB!
+            size_t fb1 = 0, tb1 = 0;
+            cudaMemGetInfo(&fb1, &tb1);
+            size_t dn_bytes = 0, gu_bytes = 0;
+            for (int l = 0; l < kLayers; ++l) {
+                dn_bytes += (size_t)weights_.layers[l].mlp_down.N * weights_.layers[l].mlp_down.K * 2;
+                gu_bytes += (size_t)weights_.layers[l].mlp_gu.N   * weights_.layers[l].mlp_gu.K   * 2;
+            }
+            if (fb1 >= dn_bytes + (4ull << 30)) {
+                for (int l = 0; l < kLayers; ++l) cache_one(weights_.layers[l].mlp_down);
+                fb1 -= dn_bytes;
+                if (fb1 >= gu_bytes + (4ull << 30)) {
+                    for (int l = 0; l < kLayers; ++l) cache_one(weights_.layers[l].mlp_gu);
+                }
+            }
+#endif
             CUDA_CHECK(cudaStreamSynchronize(stream_));
         }
     }
 
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    fprintf(stderr, "[MuseEngine] Ready! max_ctx=%d, weights=%.2f GiB, KV=%.2f GiB, GPU free=%.2f / %.2f GiB, dflash=%s, ddtree=%s(maxN=%d,suffix=%d,dyn=%d)\n",
+    fprintf(stderr, "[MuseEngine] Ready! max_ctx=%d, weights=%.2f GiB, KV=%.2f GiB, GPU free=%.2f / %.2f GiB, vision=%s, dflash=%s, ddtree=%s(maxN=%d,suffix=%d,dyn=%d)\n",
             max_ctx_,
             (double)weights_.total_vram_bytes() / (1024.0 * 1024.0 * 1024.0),
             (double)kv_bytes_ / (1024.0 * 1024.0 * 1024.0),
             (double)free_b / (1024.0 * 1024.0 * 1024.0),
             (double)total_b / (1024.0 * 1024.0 * 1024.0),
+            has_vision() ? "ON" : "OFF",
             weights_.df.loaded ? "ON" : "OFF",
             (weights_.df.loaded && use_ddtree_) ? "ON" : "OFF",
             tree_max_n_, tree_use_suffix_ ? 1 : 0, tree_dynamic_ ? 1 : 0);
@@ -356,7 +377,9 @@ void MuseEngine::forward_target_body(int T, int pos_start, const int* d_pos,
                                      bool need_logits,
                                      cudaEvent_t ev_after_tap,
                                      float eff_abl_alpha,
-                                     const float* d_abl_alpha) {
+                                     const float* d_abl_alpha,
+                                     const VisPatchSlice* vis_slices,
+                                     int n_vis_slices) {
     auto* x_res = x_res_.as<__nv_bfloat16>();
     auto* x_nrm = x_norm_.as<__nv_bfloat16>();
     auto* q_buf = q_buf_.as<__nv_bfloat16>();
@@ -368,6 +391,18 @@ void MuseEngine::forward_target_body(int T, int pos_start, const int* d_pos,
     // 1) Fused Single-Launch Embedding + weightless embed_norm + Layer-0 input_ln!
     nvfp4_embed_lookup(weights_.embed_tokens, d_ids_.as<int32_t>(), x_res, T, /*apply_rms_norm=*/true, stream_,
                        weights_.layers[0].input_ln, x_nrm);
+    if (vis_slices && n_vis_slices > 0) {
+        for (int si = 0; si < n_vis_slices; ++si) {
+            const auto& vs = vis_slices[si];
+            if (vs.count <= 0 || !vs.d_emb) continue;
+            __nv_bfloat16* dst_res = x_res + (size_t)vs.dst_tok_off * kHidden;
+            __nv_bfloat16* dst_nrm = x_nrm + (size_t)vs.dst_tok_off * kHidden;
+            CUDA_CHECK(cudaMemcpyAsync(dst_res, vs.d_emb, (size_t)vs.count * kHidden * 2,
+                                       cudaMemcpyDeviceToDevice, stream_));
+            rmsnorm_bf16(dst_res, weights_.layers[0].input_ln, dst_nrm,
+                         vs.count, kHidden, kRmsEps, stream_);
+        }
+    }
 
     const size_t swa_layer_stride  = (size_t)kSwaRingCap * kKVHeads * kHeadDim;
     const size_t full_layer_stride = (size_t)max_ctx_    * kKVHeads * kHeadDim;
@@ -427,7 +462,7 @@ void MuseEngine::forward_target_body(int T, int pos_start, const int* d_pos,
                 res_active ? ablate_rank_ : 0,
                 eff_abl_alpha,
                 abl_active ? d_abl_alpha : nullptr,
-                v_attn_l, s_attn_l, v_mlp_l, s_mlp_l);
+                v_attn_l, s_attn_l, v_mlp_l, s_mlp_l, m_mid);
         } else {
             post_norm_add_pre_norm(x_nrm, lw.post_attn_ln, x_res, lw.pre_ffn_ln, x_nrm,
                                    T, kHidden, kPostNormEps, kRmsEps, stream_);
@@ -476,9 +511,11 @@ void MuseEngine::forward_target_body(int T, int pos_start, const int* d_pos,
 void MuseEngine::forward_target(const int32_t* host_ids, int T, int pos_start,
                                 bool capture_aux, int logits_tail, int aux_row_off,
                                 bool greedy_only, cudaEvent_t ev_after_tap,
-                                float eff_abl_alpha) {
+                                float eff_abl_alpha,
+                                const VisPatchSlice* vis_slices,
+                                int n_vis_slices) {
     const float abl_a = (eff_abl_alpha >= 0.0f) ? eff_abl_alpha : subspace_alpha();
-    const bool is_m1  = (T == 1  && !capture_aux && logits_tail == 1 && !ev_after_tap);
+    const bool is_m1  = (T == 1  && !capture_aux && logits_tail == 1 && !ev_after_tap && !vis_slices && n_vis_slices == 0);
     const bool is_m16 = (T == 16 &&  capture_aux && logits_tail == 16 && !ev_after_tap);
     if (use_graphs_ && (is_m1 || is_m16)) {
         cudaGraphExec_t& exec = is_m1
@@ -512,7 +549,7 @@ void MuseEngine::forward_target(const int32_t* host_ids, int T, int pos_start,
     CUDA_CHECK(cudaMemcpyAsync(d_ids_.ptr, host_ids, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     forward_target_body(T, pos_start, nullptr, capture_aux, logits_tail,
                         /*run_argmax=*/greedy_only, nullptr, nullptr, aux_row_off, /*need_logits=*/!greedy_only,
-                        ev_after_tap, abl_a, nullptr);
+                        ev_after_tap, abl_a, nullptr, vis_slices, n_vis_slices);
 }
 
 void MuseEngine::forward_target_tree(const MuseTreePlan& plan, int active_n, int pos_start,
@@ -857,6 +894,17 @@ std::vector<int32_t> MuseEngine::generate(const std::vector<int32_t>& prompt_ids
     // 1) Prefill (keep prefix cache clean: recompute from 0 unless exact prefix match on full prompt < SWA window)
     // Because SWA rings wrap modulo 2048, we only reuse prefix when prompt extends cached_ids_ AND delta starts cleanly;
     // for rock-solid simplicity & zero stale SWA risk, check prefix reuse when cached_ids_ is exact prefix of prompt_ids[0..plen-2]:
+    if (!params.images.empty() && !has_vision()) {
+        fprintf(stderr, "[MuseEngine] ERROR: image inputs provided but vision weights are not loaded!\n");
+        stats.finish_reason = "error";
+        return out;
+    }
+    std::vector<std::tuple<int32_t, int32_t, uint64_t>> cur_img_spans;
+    cur_img_spans.reserve(params.images.size());
+    for (const auto& im : params.images) {
+        cur_img_spans.emplace_back(im.token_offset, im.num_merged_tokens(), im.content_hash);
+    }
+
     int prefix_hit = 0;
     if (!cached_ids_.empty()) {
         int lim = std::min(static_cast<int>(cached_ids_.size()), plen - 1);
@@ -865,10 +913,52 @@ std::vector<int32_t> MuseEngine::generate(const std::vector<int32_t>& prompt_ids
         // SWA ring positions were overwritten beyond prefix_hit! So reuse only when prefix_hit == cached_ids_.size().
         if (prefix_hit != static_cast<int>(cached_ids_.size())) prefix_hit = 0;
         if (use_df && !df_cached_valid_) prefix_hit = 0;
+        // Image content-hash safety: two different images with identical resolution produce identical <|patch|> IDs.
+        if (prefix_hit > 0) {
+            if (cur_img_spans.size() < cached_images_.size() ||
+                !std::equal(cached_images_.begin(), cached_images_.end(), cur_img_spans.begin())) {
+                prefix_hit = 0;
+            } else if (cur_img_spans.size() > cached_images_.size() &&
+                       std::get<0>(cur_img_spans[cached_images_.size()]) < prefix_hit) {
+                prefix_hit = 0;
+            }
+        }
     }
     if (prefix_hit == 0) df_cached_valid_ = use_df;
     else if (!use_df)    df_cached_valid_ = false;
     stats.cached_tokens = prefix_hit;
+
+    struct VisTempAllocs {
+        std::vector<__nv_bfloat16*> ptrs;
+        cudaStream_t st = nullptr;
+        ~VisTempAllocs() {
+            bool any = false;
+            for (void* p : ptrs) if (p) { any = true; break; }
+            if (any) {
+                cudaStreamSynchronize(st);
+                for (__nv_bfloat16* p : ptrs) if (p) cudaFree(p);
+            }
+        }
+    } vis_embs{std::vector<__nv_bfloat16*>(params.images.size(), nullptr), stream_};
+
+    for (size_t i = 0; i < params.images.size(); ++i) {
+        const auto& im = params.images[i];
+        const int32_t m   = im.num_merged_tokens();
+        const int32_t beg = im.token_offset;
+        const int32_t end = beg + m;
+        if (m <= 0 || beg < 0 || end > plen) {
+            fprintf(stderr, "[MuseEngine] ERROR: invalid image span (%d..%d) for plen=%d\n", beg, end, plen);
+            stats.finish_reason = "error";
+            return out;
+        }
+        if (end > prefix_hit && beg < plen) {
+            CUDA_CHECK(cudaMalloc(&vis_embs.ptrs[i], static_cast<size_t>(m) * kHidden * 2));
+            if (!vision_enc_.encode_image(im, vis_embs.ptrs[i], stream_)) {
+                stats.finish_reason = "error";
+                return out;
+            }
+        }
+    }
 
     auto t_pf0 = std::chrono::steady_clock::now();
     const int df_keep_from = std::max(0, plen - kDfWindow);
@@ -881,8 +971,25 @@ std::vector<int32_t> MuseEngine::generate(const std::vector<int32_t>& prompt_ids
         const bool need_df = use_df && (off + n > df_keep_from);
         const int aux_off  = need_df ? std::max(0, df_keep_from - off) : n;
         const bool overlap_df = is_last && need_df && can_async_df;
+        std::vector<VisPatchSlice> chunk_vis;
+        for (size_t i = 0; i < params.images.size(); ++i) {
+            if (!vis_embs.ptrs[i]) continue;
+            const int32_t beg = params.images[i].token_offset;
+            const int32_t end = beg + params.images[i].num_merged_tokens();
+            const int32_t ov0 = std::max(off, beg);
+            const int32_t ov1 = std::min(off + n, end);
+            if (ov1 > ov0) {
+                chunk_vis.push_back({
+                    vis_embs.ptrs[i] + static_cast<size_t>(ov0 - beg) * kHidden,
+                    ov0 - off,
+                    ov1 - ov0
+                });
+            }
+        }
         forward_target(prompt_ids.data() + off, n, off, need_df, is_last ? 1 : 0, aux_off,
-                       is_last && greedy, overlap_df ? ev_aux_ready_ : nullptr, eff_abl);
+                       is_last && greedy, overlap_df ? ev_aux_ready_ : nullptr, eff_abl,
+                       chunk_vis.empty() ? nullptr : chunk_vis.data(),
+                       static_cast<int>(chunk_vis.size()));
         if (need_df) {
             if (overlap_df) {
                 CUDA_CHECK(cudaStreamWaitEvent(df_stream_, ev_aux_ready_, 0));
@@ -908,6 +1015,7 @@ std::vector<int32_t> MuseEngine::generate(const std::vector<int32_t>& prompt_ids
     stats.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
     cached_ids_.assign(prompt_ids.begin(), prompt_ids.end());
+    cached_images_ = std::move(cur_img_spans);
     auto join_async_df = [&]() {
         if (df_async_pending) {
             CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_df_ready_, 0));

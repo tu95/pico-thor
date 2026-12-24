@@ -49,7 +49,30 @@ constexpr int32_t kTokEom      = 200007; // <|eom|>
 constexpr int32_t kTokEot      = 200008; // <|eot|>
 constexpr int32_t kTokPad      = 200018; // <|finetune_right_pad|>
 constexpr int32_t kTokStart    = 200022; // <|start|>
-constexpr int32_t kTokMessage  = 200023; // <|message|>
+constexpr int32_t kTokMessage    = 200023; // <|message|>
+constexpr int32_t kTokImageStart = 200080; // <|image_start|>
+constexpr int32_t kTokImageEnd   = 200081; // <|image_end|>
+constexpr int32_t kTokVideo      = 200091; // <|video|>
+constexpr int32_t kTokPatch      = 200092; // <|patch|>
+
+// Native ViT-G/14 Vision Tower + Adapter + Projection (Muse-Glimmer-1.5)
+constexpr int kVisLayers      = 50;
+constexpr int kVisHidden      = 1536;
+constexpr int kVisInter       = 8960;
+constexpr int kVisHeads       = 16;
+constexpr int kVisHeadDim     = 96;
+constexpr int kVisPatch       = 14;
+constexpr int kVisTemporal    = 2;
+constexpr int kVisMerge       = 2;
+
+constexpr int kVisWindowSize  = 32;
+constexpr int kVisPosGrid     = 32;
+constexpr float kVisEps       = 1e-5f;
+constexpr float kVisRopeTheta = 10000.0f;
+constexpr int kVisOutHidden   = 6144; // 1536 * 4
+constexpr int kVisProjHidden  = 4096;
+
+inline constexpr bool is_vis_full_layer(int l) { return ((l & 3) == 3) || (l == kVisLayers - 1); }
 
 // DFlash-2 Assistant (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
 constexpr int kDfLayers        = 5;
@@ -145,10 +168,15 @@ __device__ __forceinline__ uint32_t ue4m3_to_f16x2_u32(uint32_t u) {
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(u));
     return d;
 #else
-    float f = fp8_e4m3_to_f32((uint8_t)(u & 0x7Fu));
-    if ((u & 0x7Fu) == 0x7Fu) f = 0.0f;
-    __half2 h = __float2half2_rn(f);
-    return *reinterpret_cast<uint32_t*>(&h);
+    const uint32_t u7 = u & 0x7Fu;
+    const uint32_t h  = (u7 == 0x7Fu) ? 0u : ((u7 < 8u) ? (u7 << 7) : (0x2000u + (u7 << 7)));
+    const uint32_t p  = h | (h << 16);
+    if (u7 < 8u) {
+        const uint32_t s = 0x5C005C00u; // 256.0f
+        __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&p), *reinterpret_cast<const __half2*>(&s));
+        return *reinterpret_cast<uint32_t*>(&r);
+    }
+    return p;
 #endif
 }
 
@@ -191,15 +219,14 @@ __device__ __forceinline__ void e2m1x8_to_f16x2(uint32_t w, uint32_t (&d)[4]) {
         " cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(w));
 #else
-    static constexpr float lut[16] = {
-        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
-    };
+    const uint32_t kScale16384 = 0x74007400u; // 16384.0f
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        uint8_t b = (w >> (8 * j)) & 0xFFu;
-        __half2 h = __floats2half2_rn(lut[b & 0xFu], lut[b >> 4]);
-        d[j] = *reinterpret_cast<uint32_t*>(&h);
+        const uint32_t b    = (w >> (8 * j)) & 0xFFu;
+        const uint32_t pair = (b & 0x0Fu) | ((b & 0xF0u) << 12);
+        const uint32_t raw  = ((pair & 0x00080008u) << 12) | ((pair & 0x00070007u) << 9);
+        __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&raw), *reinterpret_cast<const __half2*>(&kScale16384));
+        d[j] = *reinterpret_cast<uint32_t*>(&r);
     }
 #endif
 }

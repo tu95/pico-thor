@@ -20,6 +20,46 @@ struct Nvfp4Mat {
     int            K           = 0;
 };
 
+struct Mxfp8Mat {
+    __nv_fp8_e4m3* w      = nullptr; // [N, K] row-major
+    uint8_t*       scales = nullptr; // [N, K/32] E8M0 exponents
+    int            N      = 0;
+    int            K      = 0;
+};
+
+struct VisionLayerWeights {
+    __nv_bfloat16* norm1_w   = nullptr;
+    __nv_bfloat16* norm1_b   = nullptr;
+    __nv_bfloat16* norm2_w   = nullptr;
+    __nv_bfloat16* norm2_b   = nullptr;
+    Mxfp8Mat       q_proj;
+    Mxfp8Mat       k_proj;
+    Mxfp8Mat       v_proj;
+    Mxfp8Mat       proj;
+    __nv_bfloat16* q_bias    = nullptr;
+    __nv_bfloat16* k_bias    = nullptr;
+    __nv_bfloat16* v_bias    = nullptr;
+    __nv_bfloat16* proj_bias = nullptr;
+    Nvfp4Mat       fc1;
+    __nv_bfloat16* fc1_bias  = nullptr;
+    Mxfp8Mat       fc2;
+    __nv_bfloat16* fc2_bias  = nullptr;
+};
+
+struct MuseVisionWeights {
+    bool               loaded      = false;
+    __nv_bfloat16*     patch_emb   = nullptr; // [1536, 1176]
+    __nv_bfloat16*     pos_emb     = nullptr; // [1024, 1536]
+    __nv_bfloat16*     ln_pre_w    = nullptr;
+    __nv_bfloat16*     ln_pre_b    = nullptr;
+    __nv_bfloat16*     ln_post_w   = nullptr;
+    __nv_bfloat16*     ln_post_b   = nullptr;
+    VisionLayerWeights layers[kVisLayers];
+    __nv_bfloat16*     adapter_fc1 = nullptr; // [4096, 6144]
+    __nv_bfloat16*     adapter_fc2 = nullptr; // [4096, 4096]
+    __nv_bfloat16*     projection  = nullptr; // [6656, 4096]
+};
+
 struct TargetLayerWeights {
     __nv_bfloat16* input_ln        = nullptr; // [6656] (+1 folded!)
     __nv_bfloat16* post_attn_ln    = nullptr; // [6656] (+1 folded, eps=1e-8)
@@ -76,12 +116,14 @@ public:
 
     bool load_target(const std::string& model_dir, std::string& err);
     bool load_dflash(const std::string& draft_dir, std::string& err);
+    bool load_vision(const std::string& model_dir, std::string& err);
 
     Nvfp4Mat           embed_tokens;       // [202048, 6656]
     __nv_bfloat16*     final_norm = nullptr; // [6656] plain (NO +1)
     Nvfp4Mat           lm_head;            // [202048, 6656]
     TargetLayerWeights layers[kLayers];
     DFlashWeights      df;
+    MuseVisionWeights  vis;
 
     size_t total_vram_bytes() const { return total_bytes_; }
     void*  alloc_extra_gpu(size_t bytes) { return alloc_gpu(bytes); }
@@ -90,6 +132,8 @@ private:
     void* alloc_gpu(size_t bytes);
     __nv_bfloat16* load_bf16(const pico::SafetensorsRepo& repo, const std::string& name,
                              bool add_one, std::string& err);
+    bool load_mxfp8(const pico::SafetensorsRepo& repo, const std::string& prefix,
+                    Mxfp8Mat& out, std::string& err);
     bool load_nvfp4(const pico::SafetensorsRepo& repo, const std::string& prefix,
                     Nvfp4Mat& out, bool load_input_scale, bool pre_swizzle, std::string& err);
     bool load_nvfp4_fused_n(const pico::SafetensorsRepo& repo,

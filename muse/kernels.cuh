@@ -71,7 +71,8 @@ void target_fused_attn_to_mlp_to_next(const __nv_bfloat16* attn_out_proj,
                                       const float* abl_v_attn = nullptr,
                                       float abl_s_attn = 0.0f,
                                       const float* abl_v_mlp = nullptr,
-                                      float abl_s_mlp = 0.0f);
+                                      float abl_s_mlp = 0.0f,
+                                      __nv_bfloat16* m_mid_buf = nullptr);
 
 // Fused NVFP4 SwiGLU Gate+Up from a single fused [2*N, K] matrix (Meta QAT W4A4 tcgen05 or W4A16)
 void nvfp4_silu_gate_up_fused(const Nvfp4Mat& Wgu,
@@ -120,6 +121,14 @@ void bf16_linear(const __nv_bfloat16* W,
                  __nv_bfloat16* Y,
                  int M, int N, int K,
                  cudaStream_t st);
+
+// Scaled BF16 linear: Y[M, N] = alpha * (X[M, K] @ W[N, K]^T)
+void bf16_linear_alpha(const __nv_bfloat16* W,
+                       const __nv_bfloat16* X,
+                       __nv_bfloat16* Y,
+                       int M, int N, int K,
+                       float alpha,
+                       cudaStream_t st);
 
 // RMSNorm: Y = rmsnorm(X, eps) * (W ? W : 1)
 void rmsnorm_bf16(const __nv_bfloat16* X,

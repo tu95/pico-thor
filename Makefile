@@ -7,8 +7,9 @@ endif
 CXX      ?= g++
 GENCODE  := -gencode arch=compute_110a,code=sm_110a
 LINEINFO ?=
-CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread -ffile-prefix-map=$(CURDIR)=.
-NVFLAGS  := -ccbin $(CXX) -O3 -std=c++20 $(GENCODE) --use_fast_math $(LINEINFO) \
+BLACKWELL_DEF := $(if $(findstring compute_10,$(GENCODE))$(findstring compute_11,$(GENCODE)),-DMUSE_BLACKWELL_TARGET,)
+CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread -ffile-prefix-map=$(CURDIR)=. $(BLACKWELL_DEF)
+NVFLAGS  := -ccbin $(CXX) -O3 -std=c++20 $(GENCODE) $(BLACKWELL_DEF) --use_fast_math $(LINEINFO) \
             -Xcompiler "-O3 -pthread -fopenmp -Wall -Wno-unused-parameter -Wno-sign-compare -ffile-prefix-map=$(CURDIR)=." \
             -Xptxas -v
 
@@ -107,9 +108,9 @@ test-spec-tree: dirs $(SRC_DIR)/spec_tree.hpp tests/test_spec_tree.cpp
 # ============================================================================
 MUSE_DIR      := muse
 MUSE_HDRS     := $(wildcard $(MUSE_DIR)/*.cuh $(MUSE_DIR)/*.hpp) $(SRC_DIR)/safetensors.hpp
-MUSE_CU_SRCS  := $(MUSE_DIR)/weights.cu $(MUSE_DIR)/kernels.cu $(MUSE_DIR)/engine.cu $(MUSE_DIR)/main.cu
+MUSE_CU_SRCS  := $(MUSE_DIR)/weights.cu $(MUSE_DIR)/kernels.cu $(MUSE_DIR)/vision.cu $(MUSE_DIR)/engine.cu $(MUSE_DIR)/main.cu
 MUSE_CU_OBJS  := $(patsubst $(MUSE_DIR)/%.cu,$(BUILD_DIR)/muse/%.o,$(MUSE_CU_SRCS))
-MUSE_CPP_OBJS := $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/muse/tokenizer.o
+MUSE_CPP_OBJS := $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/muse/tokenizer.o $(BUILD_DIR)/muse/vision_prep.o
 MUSE_TARGET   := $(BUILD_DIR)/pico-muse
 
 muse-dirs:
@@ -127,11 +128,16 @@ $(MUSE_TARGET): $(MUSE_CPP_OBJS) $(MUSE_CU_OBJS)
 muse: muse-dirs $(MUSE_TARGET)
 
 # Host-only unit tests (ASan+UBSan safe, runs on Mac or Thor without CUDA)
-test-muse: muse-dirs $(MUSE_DIR)/tokenizer.cpp $(MUSE_DIR)/chat_template.hpp $(MUSE_DIR)/muse_tree.hpp tests/test_muse.cpp
+test-muse: muse-dirs $(MUSE_DIR)/tokenizer.cpp $(MUSE_DIR)/vision_prep.cpp $(MUSE_DIR)/chat_template.hpp $(MUSE_DIR)/muse_tree.hpp tests/test_muse.cpp
 	$(CXX) -O1 -g -std=c++20 -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined \
 		-I$(SRC_DIR) -I$(MUSE_DIR) -Ithird_party \
-		$(MUSE_DIR)/tokenizer.cpp tests/test_muse.cpp -o $(BUILD_DIR)/muse/test_muse
+		$(MUSE_DIR)/tokenizer.cpp $(MUSE_DIR)/vision_prep.cpp tests/test_muse.cpp -o $(BUILD_DIR)/muse/test_muse -lpthread
 	./$(BUILD_DIR)/muse/test_muse
+
+# GPU kernel equivalence tests (requires CUDA; sm_80/sm_86 + sm_110a)
+test-muse-gpu: muse-dirs $(BUILD_DIR)/muse/weights.o $(BUILD_DIR)/muse/kernels.o $(BUILD_DIR)/safetensors.o tests/test_muse_sm80_kernels.cu
+	$(NVCC) $(NVFLAGS) -I$(SRC_DIR) -I$(MUSE_DIR) tests/test_muse_sm80_kernels.cu $(BUILD_DIR)/muse/weights.o $(BUILD_DIR)/muse/kernels.o $(BUILD_DIR)/safetensors.o -o $(BUILD_DIR)/muse/test_muse_sm80_kernels $(LDFLAGS)
+	./$(BUILD_DIR)/muse/test_muse_sm80_kernels
 
 clean:
 	rm -rf $(BUILD_DIR)

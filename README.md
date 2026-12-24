@@ -14,7 +14,7 @@
 1. **`Qwen4-35B-A3B-NVFP4` — 单机部署 & 双机 `PP=2` 流水线并行（同一二进制 `build/pico-qwen4`）**：
    - **单机模式（`1× Thor` · `./serve-qwen4.sh`）**：单卡装下完整 `256E top-8` 混合专家（3B 激活）+ `QSA` 稀疏注意力 + `GDN` 线性注意力 + `HC4` 超连接 + **原生 BF16 27L ViT 多模态视觉** + `DFlash2-Agent + Pairwise-DDTree + 在线后缀自动机`，支持 `4×`～`6×262K` 连续批处理、可选 `OpenUncensored` 正交消融 LoRA（`416 KiB` 显存）与内置纯 GPU Web 监控/并发测速台。
    - **双机 `PP=2` 模式（`2× Thor` · `./serve-qwen4-pp.sh` · `2.5GbE / 5GbE / 10GbE`）**：Node 1（`Stage 1 Worker`：L0..20 + PLE）与 Node 2（`Stage 2 Head`：L21..39 + 27L ViT + DFlash2-Agent + HTTP/WebUI `:8000`）对称切分 `5+5` 层 QSA KV 池，轻松常驻 **`8 × 262,144`（总池 `2.1M` tokens）** 且每台留有 `~12 GiB` 显存余量；搭载 **Wave-C2 统一内存内核 `MSG_ZEROCOPY` + GPU 异步 0-bit 无损线缆编解码器**（`0.0 ms` CPU 打包开销、跨机流量 `-24.6%`、启动自检 `65,536` 种 BF16 位模式 `memcmp == 0`），**`128K` 冷 Prefill 冲至 `14,518.2 tok/s`（`8.77 秒` 读完 `128K`，达 14-SM 物理极限的 `97.3%`）**，单流 `B=1` 解码 **`167.2 tok/s`**，4 路并发解码 **`513.5 tok/s`**！
-2. **`Muse-Glimmer-1.5-30B-NVFP4` — 单机百万上下文部署（`build/pico-muse` · `./serve-muse.sh`）**：Meta 52 层全稠密（30B 全激活，`39` 层 SWA-2048 + `13` 层 Full GQA-16 + Sandwich RMSNorm + Gated Attention）+ **`1M（1,048,576）` 100% BF16 KV 缓存** + `Wave-5b tcgen05` 预填充（`o_proj` 达硅片峰值 **`99.44%`**）+ `5L DFlash-2 + 0-Bit Pairwise-DDTree + 在线后缀自动机` + **免 LoRA 原生融合 `OpenUncensored` 52 层残差正交消融（`abliteration_edit.safetensors`）** + 原生 `<atem:function_calls>` 并行多工具调用。
+2. **`Muse-Glimmer-1.5-30B-NVFP4` — 单机百万上下文部署（`build/pico-muse` · `./serve-muse.sh`）**：Meta 52 层全稠密（30B 全激活，`39` 层 SWA-2048 + `13` 层 Full GQA-16 + Sandwich RMSNorm + Gated Attention）+ **`1M（1,048,576）` 100% BF16 KV 缓存** + `Wave-5b tcgen05` 预填充（`o_proj` 达硅片峰值 **`99.44%`**）+ `5L DFlash-2 + 0-Bit Pairwise-DDTree + 在线后缀自动机` + **免 LoRA 原生融合 `OpenUncensored` 52 层残差正交消融（`abliteration_edit.safetensors`）** + 原生 `<atem:function_calls>` 并行多工具调用 + **原生 `50L ViT-G/14` 多模态视觉**（官方权重自带 `1,159` 个视觉张量 `~1.61 GiB`，MXFP8+NVFP4 混合精度加载、`2×2` Pixel Shuffle、`content_hash` 前缀缓存图文隔离，OpenAI `image_url` / Anthropic `image` 双协议入图）+ **Ampere `sm_80`/`sm_86`（A100 80GB / RTX 3090）源码级移植**（单份源码 `#ifdef MUSE_BLACKWELL_TARGET` 编译期分支，零查表 bit-exact 反量化 + 确定性 `Split-K=8`，裸解码 `40.23 → 52.19+ tok/s`）。详见 [`docs/MUSE-VISION.md`](docs/MUSE-VISION.md)。
 
 > **零损精度红线**：全栈引擎（无论是单机还是双机 `PP=2` 跨机线缆传输）严守 **在各自官方 `NVFP4` 原生权重精度基础上，一点精度都不降** —— 不做任何有损重编码、低秩截断或 KV 降位，100% 贪心逐位一致（`0.000000`）。Release `v0.12.0` 内置 **`pico-qwen4` 与 `pico-muse` 双预编译 `sm_110a` 二进制 + 用户态 CUDA 13.5.1 运行时**，原厂 CUDA 12.x 车机免编译开箱即用，原生暴露 **OpenAI `/v1/chat/completions`** 与 **Anthropic Claude Code `/v1/messages`** 双协议接口。
 
@@ -339,9 +339,9 @@ wire_api = "chat"
         },
         {
           "id": "muse-glimmer-1.5-30b",
-          "name": "Muse Glimmer 1.5 30B (Thor 1M BF16)",
+          "name": "Muse Glimmer 1.5 30B (Thor 1M BF16 + Vision)",
           "reasoning": true,
-          "input": ["text"],
+          "input": ["text", "image"],
           "contextWindow": 1048576,
           "maxTokens": 32768
         }
@@ -412,12 +412,15 @@ Wave-C2 针对 Thor 统一内存与 USB/PCIe `2.5GbE+` 互连做了两项关键�
 
 `pico-muse`（`muse/`）针对 Meta `Muse-Glimmer-1.5-30B-NVFP4`（52 层全稠密 30B，`39` 层 SWA-2048 + `13` 层全局注意力）与 `5L DFlash-2` 草稿器做了全栈 `sm_110a` 原生 PTX 重构，**全核 `0` 寄存器溢出**：仅用 **`13.19 GiB`** 装下完整 **`1M（1,048,576）` 纯 BF16 KV**，配合 `8.79 GiB` BF16 Prefill 权重缓存，`o_proj` 实测达 **`109.05 TFLOPS`（硅片 BF16 峰值 `99.44%`）**；同时寄存器内联融合 `OpenUncensored` `abliteration_edit.safetensors`（`2.64 MiB` 显存，拒答率 `99%→5%`，`MMLU 87.7%` 零损）。
 
+> **本 PR 新增**：原生 `50L ViT-G/14` 多模态视觉（官方权重自带 `1,159` 个视觉张量 `~1.61 GiB`，此前仅文本链路）+ Ampere `sm_80`/`sm_86`（A100 80GB / RTX 3090）源码级移植。多模态看图 OCR 实测：Thor `89–131.8 tok/s`，A100 `170.05 tok/s`；Ampere 裸解码 `40.23 → 52.19+ tok/s`（`+31.3%`，确定性 `Split-K=8`）。完整技术细节与双卡并列实测表见 [`docs/MUSE-VISION.md`](docs/MUSE-VISION.md)。
+
 | 上下文 / 工作负载（30B 全稠密 · 14-SM Thor） | 基线 / 裸 `M=1` | **`pico-muse` 实测（100% 逐位一致）** | 关键指标 |
 | :--- | ---: | ---: | :--- |
 | **冷 Prefill `1K / 4K / 16K / 32K / 64K`** | `2,010 → 1,847 tok/s` | **`3,668 / 3,224 / 3,060 / 2,730 / 2,207 tok/s`** | **`+60% ~ +82.5%`**，`7/7` 捞针全中 |
 | **单流代码生成 / C++ 算法 / 散文（`Pairwise-DDTree + SAM`）** | `16.24 tok/s` (`96.2%` BW) | **`53.33 – 63.30`** / **`62.45`** / **`38.17 tok/s`** | **`2.35× – 3.90×`** 零损加速 |
 | **结构化 JSON Schema / 深度推理 `high`** | `16.24 tok/s` | **`111.45 tok/s`** (`AL 9.38`) / **`79.63 tok/s`** (`AL 6.64`) | **`4.90× – 6.86×`** 零损加速 |
 | **Agent 多轮并行工具调用（Claude Code / Codex / Pi）** | `16.24 tok/s` | **`135.6 – 165.2 tok/s`** (`AL 11.0 – 12.7`) | **`8.3× – 10.0×`**，`158K` 会话验证 |
+| **多模态看图 OCR / 识别（本 PR 新增 `50L ViT-G/14`）** | —（此前仅文本） | **`89 – 131.8 tok/s`**（Thor）/ **`170.05 tok/s`**（A100 `sm_80`） | 原生视觉，`content_hash` 前缀缓存图文隔离 |
 
 ---
 
@@ -450,7 +453,7 @@ pico-thor/
 ├── install_service.sh         # systemd 服务安装器（--qwen4 / --qwen4-pp1 / --qwen4-pp2 / --muse，自动互斥防冲突）
 ├── ensure_hugepages.sh        # DRIVE OS HugePages 与分区自动清理守护屏蔽脚本
 ├── src/                       # 引擎一：Qwen4-35B-A3B（含 pp_wire.hpp / pp_pipeline.cu Wave-C2 双机 PP=2 引擎）
-├── muse/                      # 引擎二：Muse-Glimmer-1.5-30B + DFlash-2 + 1M BF16 KV + 原生双协议
+├── muse/                      # 引擎二：Muse-Glimmer-1.5-30B + DFlash-2 + 1M BF16 KV + 原生 50L ViT-G/14 视觉 + Ampere sm_80/86 移植 + 原生双协议
 ├── web/                       # 内置零构建纯 GPU 监控面板、/api-monitor 与一键测速台
 ├── scripts/                   # setup_cuda13_thor.sh (v0.12.0 免编译安装器)、tune_pp2_network.sh、thor_bench.py
 └── tests/                     # test_loader / test_antiloop / test_spec_tree / test_muse / test_sglang_api.py

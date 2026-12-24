@@ -2,6 +2,7 @@
 #include "chat_template.hpp"
 #include "muse_tree.hpp"
 #include "tokenizer.hpp"
+#include "vision_prep.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -512,6 +513,21 @@ int main() {
     if (test_tokenizer_and_channel_parser()) return 1;
     if (test_nvfp4_swizzle_bijection()) return 1;
     if (test_spec_tree_ddtree_and_suffix()) return 1;
+    {
+        auto sz = muse::muse_aspect_preserving_size(560, 1120);
+        CHECK(sz.first == 560 && sz.second == 1120);
+        nlohmann::json mm = nlohmann::json::array({
+            {{"role", "user"}, {"content", nlohmann::json::array({
+                {{"type", "text"}, {"text", "Look:"}},
+                {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,iVBORw0KGgo="}}}},
+                {{"type", "text"}, {"text", "done"}}
+            })}}
+        });
+        std::vector<nlohmann::json> imgs;
+        std::string p = muse::render_muse_chat_prompt(mm, "low", nlohmann::json::array(), nlohmann::json::object(), &imgs);
+        CHECK(imgs.size() == 1);
+        CHECK(p.find("Look:<|patch|>done") != std::string::npos);
+    }
     if (test_orthogonal_subspace_projector()) return 1;
     printf("ALL MUSE UNIT TESTS PASSED (%d assertions, ASan+UBSan clean)\n", g_pass);
     return 0;

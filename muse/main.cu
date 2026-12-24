@@ -2,6 +2,7 @@
 #include "chat_template.hpp"
 #include "engine.cuh"
 #include "tokenizer.hpp"
+#include "vision_prep.hpp"
 
 #include "httplib.h"
 #include "json.hpp"
@@ -53,6 +54,7 @@ int main(int argc, char** argv) {
     float temp = 0.0f;
     std::string effort = "low";
     bool test_forward  = false;
+    bool test_vision   = false;
     bool test_ablation = false;
     bool run_bench     = false;
     bool run_bench_pf  = false;
@@ -85,6 +87,7 @@ int main(int argc, char** argv) {
         else if (a == "--subspace-rank"  || a == "--ablate-rank")  subspace_rank  = std::atoi(next().c_str());
         else if (a == "--calibrate-subspace") { calib_in_path = next(); calib_out_path = next(); }
         else if (a == "--test-forward")  test_forward  = true;
+        else if (a == "--test-vision")   test_vision   = true;
         else if (a == "--test-ablation") test_ablation = true;
         else if (a == "--bench")         run_bench     = true;
         else if (a == "--bench-prefill") run_bench_pf  = true;
@@ -93,15 +96,23 @@ int main(int argc, char** argv) {
         else if (a == "--help" || a == "-h") {
             printf("Usage: pico-muse --model <dir> [--dflash2 <dir>] [--subspace <abliteration_edit.safetensors>]\n"
                    "       [--subspace-alpha 1.0] [--effort low|medium|high|xhigh] [--max-context 1048576]\n"
-                   "       [--api-key <token>] [--test-forward | --test-ablation | --bench | --bench-prefill |\n"
+                   "       [--api-key <token>] [--test-vision | --test-forward | --test-ablation | --bench | --bench-prefill |\n"
                    "        --profile | --serve-http --host 0.0.0.0 --port 8000 --alias muse-glimmer-1.5-30b]\n");
             return 0;
         }
     }
 
+    if (test_vision && model_dir.empty()) {
+        return muse::vision_self_test() ? 0 : 1;
+    }
+
     if (model_dir.empty()) {
         fprintf(stderr, "Error: --model <dir> is required\n");
         return 1;
+    }
+
+    if (test_vision) {
+        if (!muse::vision_self_test()) return 1;
     }
 
     muse::MuseTokenizer tok;
@@ -116,6 +127,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[ERROR] Engine: %s\n", err.c_str());
         return 1;
     }
+    if (test_vision && !run_bench && !run_bench_pf && !test_forward && !serve_http) return 0;
 
     if (!calib_out_path.empty()) {
         struct Pair { std::string pos; std::string neg; };
@@ -456,6 +468,7 @@ int main(int argc, char** argv) {
                 {"engine", "pico-thor"},
                 {"model", alias},
                 {"api_key", !api_key.empty()},
+                {"vision", eng.has_vision()},
                 {"dflash2", eng.has_dflash()},
                 {"ddtree", eng.has_ddtree()},
                 {"suffix_automaton", eng.has_suffix()},
@@ -564,8 +577,14 @@ int main(int argc, char** argv) {
             json tools = (body.contains("tools") && body["tools"].is_array()) ? body["tools"] : json::array();
             json rf = (body.contains("response_format") && body["response_format"].is_object()) ? body["response_format"] : json::object();
             std::string eff = jget<std::string>(body, "reasoning_effort", effort);
-            std::string p = render_muse_chat_prompt(msgs, eff, tools, rf);
-            return (int)tok.encode(p, true).size();
+            std::vector<json> img_specs;
+            std::string p = render_muse_chat_prompt(msgs, eff, tools, rf, &img_specs);
+            auto ids = tok.encode(p, true);
+            int extra = 0;
+            for (const auto& sp : img_specs) {
+                extra += muse::estimate_image_tokens(sp) + 1;
+            }
+            return (int)ids.size() + extra;
         };
 
         svr.Post("/v1/responses/input_tokens", [&](const httplib::Request& req, httplib::Response& res) {
@@ -618,8 +637,8 @@ int main(int argc, char** argv) {
                 return;
             }
             muse::GenParams gp;
-            int req_max = jget<int>(body, "max_tokens", 1024);
-            if (req_max <= 0) req_max = 1024;
+            int req_max = jget<int>(body, "max_tokens", 32768);
+            if (req_max <= 0) req_max = 32768;
             gp.max_tokens  = std::min(req_max, std::max(1, eng.max_context() - (int)prompt_ids.size()));
             gp.temperature = jget<float>(body, "temperature", 1.0f);
             gp.top_p       = jget<float>(body, "top_p", 0.95f);
@@ -787,9 +806,44 @@ int main(int argc, char** argv) {
                 include_usage = jget<bool>(body["stream_options"], "include_usage", true);
             }
 
+            std::vector<json> img_specs;
             std::string prompt_str = render_muse_chat_prompt(
-                body.value("messages", json::array()), eff, tools, response_format);
-            auto prompt_ids = tok.encode(prompt_str, true);
+                body.value("messages", json::array()), eff, tools, response_format, &img_specs);
+            auto raw_ids = tok.encode(prompt_str, true);
+            std::vector<int32_t> prompt_ids;
+            std::vector<muse::MuseProcessedImage> proc_images;
+            if (img_specs.empty()) {
+                prompt_ids = std::move(raw_ids);
+            } else {
+                if (!eng.has_vision()) {
+                    res.status = 400;
+                    res.set_content(json({{"error", {{"message", "Vision inputs provided, but model has no vision weights loaded"}, {"type", "invalid_request_error"}}}}).dump(), "application/json");
+                    return;
+                }
+                try {
+                    prompt_ids.reserve(raw_ids.size() + img_specs.size() * 256);
+                    size_t img_idx = 0;
+                    for (int32_t id : raw_ids) {
+                        if (id == muse::kTokPatch && img_idx < img_specs.size()) {
+                            int32_t off = static_cast<int32_t>(prompt_ids.size()) + 1;
+                            auto im = muse::preprocess_image_spec(img_specs[img_idx++], off);
+                            prompt_ids.push_back(muse::kTokImageStart);
+                            prompt_ids.insert(prompt_ids.end(), static_cast<size_t>(im.num_merged_tokens()), muse::kTokPatch);
+                            prompt_ids.push_back(muse::kTokImageEnd);
+                            proc_images.push_back(std::move(im));
+                        } else {
+                            prompt_ids.push_back(id);
+                        }
+                    }
+                    if (img_idx != img_specs.size()) {
+                        throw muse::VisionInputError("image placeholder count mismatch");
+                    }
+                } catch (const std::exception& e) {
+                    res.status = 400;
+                    res.set_content(json({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}).dump(), "application/json");
+                    return;
+                }
+            }
 
             if ((int)prompt_ids.size() >= eng.max_context()) {
                 res.status = 400;
@@ -808,7 +862,7 @@ int main(int argc, char** argv) {
             } else if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
                 req_max = body["max_tokens"].get<int>();
             }
-            if (req_max <= 0) req_max = 16384;
+            if (req_max <= 0) req_max = 32768;
             const int avail = std::max(1, eng.max_context() - (int)prompt_ids.size());
 
             muse::GenParams gp;
@@ -817,6 +871,7 @@ int main(int argc, char** argv) {
             gp.top_p       = jget<float>(body, "top_p", 0.95f);
             gp.top_k       = jget<int>(body, "top_k", 64);
             gp.use_dflash  = jget<bool>(body, "use_dflash", true);
+            gp.images      = std::move(proc_images);
             if (body.contains("ablate_alpha") && body["ablate_alpha"].is_number()) {
                 gp.ablate_alpha = body["ablate_alpha"].get<float>();
             } else if (body.contains("ablate") && body["ablate"].is_boolean()) {
@@ -1147,13 +1202,20 @@ int main(int argc, char** argv) {
                     }
                     if (!m["content"].is_array()) continue;
                     std::string text_acc, think_acc;
+                    json user_parts = json::array();
+                    bool has_user_media = false;
                     json tc_arr = json::array();
                     std::vector<json> tool_results;
                     for (const auto& blk : m["content"]) {
                         if (!blk.is_object()) continue;
                         std::string btype = blk.value("type", "");
                         if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
-                            text_acc += blk["text"].get<std::string>();
+                            const std::string& t = blk["text"].get<std::string>();
+                            text_acc += t;
+                            user_parts.push_back({{"type", "text"}, {"text", t}});
+                        } else if (btype == "image" || btype == "image_url" || btype == "input_image") {
+                            has_user_media = true;
+                            user_parts.push_back(blk);
                         } else if (btype == "thinking" && blk.contains("thinking") && blk["thinking"].is_string()) {
                             think_acc += blk["thinking"].get<std::string>();
                         } else if (btype == "tool_use") {
@@ -1185,7 +1247,9 @@ int main(int argc, char** argv) {
                         msgs.push_back(std::move(am));
                     } else {
                         for (auto& tr : tool_results) msgs.push_back(std::move(tr));
-                        if (!text_acc.empty() || tool_results.empty()) {
+                        if (has_user_media) {
+                            msgs.push_back({{"role", "user"}, {"content", std::move(user_parts)}});
+                        } else if (!text_acc.empty() || tool_results.empty()) {
                             msgs.push_back({{"role", "user"}, {"content", text_acc}});
                         }
                     }
@@ -1246,8 +1310,49 @@ int main(int argc, char** argv) {
                 }
             }
 
-            std::string prompt_str = render_muse_chat_prompt(msgs, eff, tools, json::object());
-            auto prompt_ids = tok.encode(prompt_str, true);
+            std::vector<json> img_specs;
+            std::string prompt_str = render_muse_chat_prompt(msgs, eff, tools, json::object(), &img_specs);
+            auto raw_ids = tok.encode(prompt_str, true);
+            std::vector<int32_t> prompt_ids;
+            std::vector<muse::MuseProcessedImage> proc_images;
+            if (img_specs.empty()) {
+                prompt_ids = std::move(raw_ids);
+            } else {
+                if (!eng.has_vision()) {
+                    res.status = 400;
+                    res.set_content(json({{"type", "error"}, {"error", {
+                        {"type", "invalid_request_error"},
+                        {"message", "Vision inputs provided, but model has no vision weights loaded"}
+                    }}}).dump(), "application/json");
+                    return;
+                }
+                try {
+                    prompt_ids.reserve(raw_ids.size() + img_specs.size() * 256);
+                    size_t img_idx = 0;
+                    for (int32_t id : raw_ids) {
+                        if (id == muse::kTokPatch && img_idx < img_specs.size()) {
+                            int32_t off = static_cast<int32_t>(prompt_ids.size()) + 1;
+                            auto im = muse::preprocess_image_spec(img_specs[img_idx++], off);
+                            prompt_ids.push_back(muse::kTokImageStart);
+                            prompt_ids.insert(prompt_ids.end(), static_cast<size_t>(im.num_merged_tokens()), muse::kTokPatch);
+                            prompt_ids.push_back(muse::kTokImageEnd);
+                            proc_images.push_back(std::move(im));
+                        } else {
+                            prompt_ids.push_back(id);
+                        }
+                    }
+                    if (img_idx != img_specs.size()) {
+                        throw muse::VisionInputError("image placeholder count mismatch");
+                    }
+                } catch (const std::exception& e) {
+                    res.status = 400;
+                    res.set_content(json({{"type", "error"}, {"error", {
+                        {"type", "invalid_request_error"},
+                        {"message", e.what()}
+                    }}}).dump(), "application/json");
+                    return;
+                }
+            }
             if ((int)prompt_ids.size() >= eng.max_context()) {
                 res.status = 400;
                 res.set_content(json({{"type", "error"}, {"error", {
@@ -1257,14 +1362,15 @@ int main(int argc, char** argv) {
                 return;
             }
 
-            int req_max = jget<int>(body, "max_tokens", 16384);
-            if (req_max <= 0) req_max = 16384;
+            int req_max = jget<int>(body, "max_tokens", 32768);
+            if (req_max <= 0) req_max = 32768;
             muse::GenParams gp;
             gp.max_tokens  = std::min(req_max, std::max(1, eng.max_context() - (int)prompt_ids.size()));
             gp.temperature = jget<float>(body, "temperature", 1.0f);
             gp.top_p       = jget<float>(body, "top_p", 0.95f);
             gp.top_k       = jget<int>(body, "top_k", 64);
             gp.use_dflash  = jget<bool>(body, "use_dflash", true);
+            gp.images      = std::move(proc_images);
             if (body.contains("ablate_alpha") && body["ablate_alpha"].is_number()) {
                 gp.ablate_alpha = body["ablate_alpha"].get<float>();
             } else if (body.contains("ablate") && body["ablate"].is_boolean()) {

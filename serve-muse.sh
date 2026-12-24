@@ -48,6 +48,7 @@ fi
 SUBSPACE_ALPHA="${PICO_MUSE_SUBSPACE_ALPHA:-}"
 EFFORT="${PICO_EFFORT:-low}"
 MAX_CONTEXT="${PICO_MAX_CONTEXT:-1048576}"
+MAX_TOKENS="${PICO_MAX_TOKENS:-32768}"
 ALIAS="${PICO_ALIAS:-muse-glimmer-1.5-30b}"
 HOST="${PICO_HOST:-0.0.0.0}"
 PORT="${PICO_PORT:-8000}"
@@ -74,6 +75,7 @@ exec "$ROOT_DIR/build/pico-muse" \
     ${OPT_ARGS[@]+"${OPT_ARGS[@]}"} \
     --effort "$EFFORT" \
     --max-context "$MAX_CONTEXT" \
+    --max-tokens "$MAX_TOKENS" \
     --serve-http \
     --host "$HOST" \
     --port "$PORT" \

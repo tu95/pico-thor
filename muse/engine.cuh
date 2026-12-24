@@ -3,14 +3,23 @@
 #include "abliterate.hpp"
 #include "common.cuh"
 #include "muse_tree.hpp"
+#include "vision.cuh"
+#include "vision_prep.hpp"
 #include "weights.cuh"
 
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace muse {
+
+struct VisPatchSlice {
+    const __nv_bfloat16* d_emb = nullptr;
+    int dst_tok_off = 0;
+    int count       = 0;
+};
 
 struct GenParams {
     int   max_tokens   = 256;
@@ -21,6 +30,7 @@ struct GenParams {
     bool  use_dflash   = true;
     float ablate_alpha = -1.0f; // < 0: engine default; == 0: force OFF; > 0: custom projection strength
     std::vector<int32_t> stop_tokens = {kTokEos, kTokEot};
+    std::vector<MuseProcessedImage> images;
 };
 
 struct GenStats {
@@ -66,7 +76,13 @@ public:
         tree_use_suffix_ = use_suffix;
         tree_dynamic_    = dynamic_width;
     }
-    void reset_prefix_cache() { cached_ids_.clear(); df_cached_valid_ = false; suffix_idx_.reset(); }
+    bool has_vision() const { return weights_.vis.loaded && vision_enc_.is_ready(); }
+    void reset_prefix_cache() {
+        cached_ids_.clear();
+        cached_images_.clear();
+        df_cached_valid_ = false;
+        suffix_idx_.reset();
+    }
     void warmup();
     void profile_breakdown();
 
@@ -120,12 +136,16 @@ private:
                              bool need_logits = true,
                              cudaEvent_t ev_after_tap = nullptr,
                              float eff_abl_alpha = 0.0f,
-                             const float* d_abl_alpha = nullptr);
+                             const float* d_abl_alpha = nullptr,
+                             const VisPatchSlice* vis_slices = nullptr,
+                             int n_vis_slices = 0);
     void forward_target(const int32_t* host_ids, int T, int pos_start,
                         bool capture_aux, int logits_tail, int aux_row_off = 0,
                         bool greedy_only = false,
                         cudaEvent_t ev_after_tap = nullptr,
-                        float eff_abl_alpha = -1.0f);
+                        float eff_abl_alpha = -1.0f,
+                        const VisPatchSlice* vis_slices = nullptr,
+                        int n_vis_slices = 0);
     void forward_target_tree(const MuseTreePlan& plan, int active_n, int pos_start,
                              bool greedy_only = false,
                              float eff_abl_alpha = -1.0f);
@@ -212,7 +232,9 @@ private:
     // Host scratch & Suffix Automaton
     std::vector<float> h_logits_;
     std::vector<float> h_probs_;
+    MuseVisionEncoder vision_enc_;
     std::vector<int32_t> cached_ids_;
+    std::vector<std::tuple<int32_t, int32_t, uint64_t>> cached_images_;
     bool  df_cached_valid_     = false;
     float cached_ablate_alpha_ = 0.0f;
     SuffixLookupIndex     suffix_idx_;
