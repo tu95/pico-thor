@@ -8,7 +8,7 @@
 //     identical marginal distribution p(x) (0.000 KL divergence) for ANY deterministic tree.
 //
 // Suffix automaton & Empirical-Bayes lookup prior table adapted from
-// Splash (Apache-2.0, github.com/incoai/splash) / pico-thor.
+// Splash (Apache-2.0, github.com/incoai/splash) / pico-thor-qwen4.
 
 #include <algorithm>
 #include <array>
@@ -24,6 +24,10 @@ inline constexpr int kMaxTreeNodes = 48; // supports B=16, 24, 32, 48 (bitmask f
 inline constexpr int kMaxTreeDepth = 31; // max continuation depth (<= 15 for DFlash-2, <= 31 for Suffix)
 inline constexpr int kTreeDfDrafts = 15; // DFlash-2 predicts 15 draft positions per block
 inline constexpr int kTreeDfTopK   = 16; // DFlash-2 selector top-K candidates per position
+
+inline float  g_tree_gamma = 0.97f;
+inline double g_tree_cal32 = 0.88;
+inline double g_tree_cal48 = 0.44;
 
 struct MuseTreePlan {
     int      n_nodes = 1;
@@ -76,7 +80,7 @@ inline void build_pairwise_ddtree(int32_t anchor_tok,
 
     auto push_children = [&](int parent_idx, int child_depth, const float* probs, const int32_t* cids) {
         if (child_depth > max_depth) return;
-        const float pp = out.node_prob[parent_idx];
+        const float pp = out.node_prob[parent_idx] * ((child_depth >= 2) ? g_tree_gamma : 1.0f);
         for (int c = 0; c < kTreeDfTopK; ++c) {
             const float cp = probs[c];
             if (cp <= 1e-6f) continue;
@@ -146,7 +150,9 @@ public:
     static constexpr int kMinMatch       = 3;
     static constexpr int kMinFreqMatch2  = 3; // Splash-SAM: allow 2-token suffix when count >= 3 & P >= 0.75
     static constexpr int kMaxMatch       = 64;
-    static constexpr int kMaxTokens      = 16384;
+    static constexpr int kMaxTokens      = 32768;
+    static constexpr int kHeadKeep       = 8192; // Preserve system prompt + tool JSON schemas across 262K sessions!
+    static constexpr int32_t kBreakSentinel = -2;
 
     struct Edge {
         int32_t tok;
@@ -182,11 +188,29 @@ public:
     void init_from_prompt(const int32_t* toks, int n) {
         reset();
         if (!toks || n <= 0) return;
-        const int start = (n > kMaxTokens) ? (n - kMaxTokens) : 0;
-        const int cnt = n - start;
-        tokens_.reserve(cnt + 256);
-        states_.reserve((size_t)cnt * 2 + 512);
-        for (int i = start; i < n; ++i) append_one(toks[i]);
+        if (n <= kMaxTokens) {
+            tokens_.reserve(n + 256);
+            states_.reserve((size_t)n * 2 + 512);
+            for (int i = 0; i < n; ++i) {
+                if (toks[i] == kBreakSentinel) append_break();
+                else append_one(toks[i]);
+            }
+            return;
+        }
+        // Long prompt (> 32K): keep first kHeadKeep (system + tool defs) + sentinel + latest tail!
+        const int tail_n = kMaxTokens - kHeadKeep - 1;
+        tokens_.reserve(kMaxTokens + 256);
+        states_.reserve((size_t)kMaxTokens * 2 + 512);
+        for (int i = 0; i < kHeadKeep; ++i) {
+            if (toks[i] == kBreakSentinel) append_break();
+            else append_one(toks[i]);
+        }
+        append_break();
+        const int tail_start = n - tail_n;
+        for (int i = tail_start; i < n; ++i) {
+            if (toks[i] == kBreakSentinel) append_break();
+            else append_one(toks[i]);
+        }
     }
 
     void append(const int32_t* toks, int n) {
@@ -194,12 +218,23 @@ public:
         if ((int)tokens_.size() + n > kMaxTokens) {
             std::vector<int32_t> combined;
             combined.reserve(kMaxTokens);
-            const int take_new = std::min(n, kMaxTokens);
-            const int take_old = std::min((int)tokens_.size(), kMaxTokens - take_new);
-            if (take_old > 0) {
-                combined.insert(combined.end(), tokens_.end() - take_old, tokens_.end());
+            if ((int)tokens_.size() >= kHeadKeep && n < kMaxTokens - kHeadKeep - 1) {
+                combined.insert(combined.end(), tokens_.begin(), tokens_.begin() + kHeadKeep);
+                combined.push_back(kBreakSentinel);
+                const int tail_cap = kMaxTokens - kHeadKeep - 1;
+                const int take_old = std::max(0, std::min((int)tokens_.size() - kHeadKeep, tail_cap - n));
+                if (take_old > 0) {
+                    combined.insert(combined.end(), tokens_.end() - take_old, tokens_.end());
+                }
+                combined.insert(combined.end(), toks, toks + n);
+            } else {
+                const int take_new = std::min(n, kMaxTokens);
+                const int take_old = std::min((int)tokens_.size(), kMaxTokens - take_new);
+                if (take_old > 0) {
+                    combined.insert(combined.end(), tokens_.end() - take_old, tokens_.end());
+                }
+                combined.insert(combined.end(), toks + (n - take_new), toks + n);
             }
-            combined.insert(combined.end(), toks + (n - take_new), toks + n);
             init_from_prompt(combined.data(), (int)combined.size());
             return;
         }
@@ -217,8 +252,58 @@ public:
         const int begin = match_end_ + 1;
         const int total = (int)tokens_.size();
         if (begin < 0 || begin >= total) return 0;
-        const int cnt = std::min(max_count, total - begin);
-        for (int i = 0; i < cnt; ++i) out_chain[i] = tokens_[begin + i];
+        const int lim = std::min(max_count, total - begin);
+        int cnt = 0;
+        for (int i = 0; i < lim; ++i) {
+            if (tokens_[begin + i] < 0) break;
+            out_chain[cnt++] = tokens_[begin + i];
+        }
+        return cnt;
+    }
+
+    // Read-only O(1) Depth-1 Lookahead SAM Probe:
+    // Checks if appending DFlash-2 depth-1 candidate `next_tok` to the current suffix
+    // matches a >=3-token historical pattern in SuffixLookupIndex (without mutating state!),
+    // returning up to `max_count` continuation tokens AFTER `next_tok`!
+    int probe_after_one(int32_t next_tok, int32_t* out_chain, int max_count,
+                        int& out_mlen, int& out_freq, int& out_tot) const {
+        out_mlen = 0; out_freq = 0; out_tot = 0;
+        if (next_tok < 0 || !out_chain || max_count <= 0 || states_.empty()) return 0;
+        int32_t st = capped_;
+        while (st >= 0 && find_edge(st, next_tok) < 0) {
+            st = states_[st].link;
+        }
+        if (st < 0) return 0;
+        const int32_t nxt  = find_edge(st, next_tok);
+        const int32_t mlen = std::min<int32_t>(kMaxMatch, states_[st].len + 1);
+        if (nxt < 0 || mlen < kMinMatch) return 0;
+
+        int32_t best_pos = -1, tot = 0;
+        const int32_t best_c = best_out_continuation(nxt, best_pos, tot);
+        int32_t end_pos = -1;
+        if (best_c >= 2 && best_pos >= 0) {
+            end_pos  = best_pos;
+            out_freq = best_c;
+            out_tot  = tot;
+        } else if (mlen >= 4 && states_[nxt].recent >= 0 && states_[nxt].recent + 1 < (int32_t)tokens_.size()) {
+            end_pos  = states_[nxt].recent;
+            out_freq = std::max<int32_t>(1, best_c);
+            out_tot  = std::max<int32_t>(1, tot);
+        } else {
+            return 0;
+        }
+
+        const int begin = end_pos + 1;
+        const int total = (int)tokens_.size();
+        if (begin < 0 || begin >= total) return 0;
+        const int lim = std::min(max_count, total - begin);
+        int cnt = 0;
+        for (int i = 0; i < lim; ++i) {
+            if (tokens_[begin + i] < 0) break;
+            out_chain[cnt++] = tokens_[begin + i];
+        }
+        if (cnt <= 0) return 0;
+        out_mlen = mlen;
         return cnt;
     }
 
@@ -290,6 +375,15 @@ private:
         }
         best_prev_pos = best_p;
         return best_c;
+    }
+
+    void append_break() {
+        append_one(kBreakSentinel);
+        capped_      = 0;
+        match_len_   = 0;
+        match_end_   = 0;
+        match_freq_  = 0;
+        match_total_ = 0;
     }
 
     void append_one(int32_t tok) {
@@ -372,10 +466,10 @@ private:
                 match_total_ = std::max<int32_t>(1, tot);
             }
         } else if (rlen == 2) {
-            // Splash-SAM high-confidence 2-token suffix trigger (cnt >= 3 and P >= 0.75)
+            // Splash-SAM high-confidence 2-token suffix trigger (cnt >= 3 and P >= 0.75, or exact 2/2 unambiguous match!)
             int32_t best_pos = -1, tot = 0;
             const int32_t best_c = best_out_continuation(rep, best_pos, tot);
-            if (best_c >= kMinFreqMatch2 && best_pos >= 0 && best_c * 4 >= tot * 3) {
+            if (best_pos >= 0 && ((best_c >= kMinFreqMatch2 && best_c * 4 >= tot * 3) || (best_c == 2 && tot == 2))) {
                 match_len_   = 2;
                 match_end_   = best_pos;
                 match_freq_  = best_c;
@@ -504,14 +598,55 @@ inline void fuse_suffix_into_muse_tree(const MuseTreePlan& df_in,
     const int clen = (mlen >= 2)
                      ? lookup.proposals(chain, std::min(max_depth, kMaxTreeDepth))
                      : 0;
-    if (clen <= 0) {
+
+    // Depth-1 Lookahead SAM Grafting: probe top-4 DFlash-2 depth-1 children of root!
+    struct D1Graft {
+        int32_t d1_tok   = -1;
+        float   d1_prob  = 0.0f;
+        int     clen     = 0;
+        int32_t chain[12]= {};
+        float   joint[12]= {};
+    };
+    D1Graft grafts[4];
+    int n_grafts = 0;
+    if (max_depth >= 2 && df_in.n_nodes > 1) {
+        int probed = 0;
+        for (int i = 1; i < df_in.n_nodes && probed < 4; ++i) {
+            if (df_in.parent[i] != 0) continue;
+            ++probed;
+            const int32_t d1_tok = df_in.tok[i];
+            // Skip if identical to Depth-0 SAM chain[0] (already covered by primary chain)
+            if (clen > 0 && chain[0] == d1_tok) continue;
+            int g_mlen = 0, g_freq = 0, g_tot = 0;
+            int32_t g_chain[12] = {};
+            const int lim_d1 = std::min(12, max_depth - 1);
+            const int g_clen = lookup.probe_after_one(d1_tok, g_chain, lim_d1, g_mlen, g_freq, g_tot);
+            if (g_clen <= 0 || (g_mlen < 4 && g_freq < 3)) continue;
+
+            D1Graft& g = grafts[n_grafts++];
+            g.d1_tok  = d1_tok;
+            g.d1_prob = std::clamp(df_in.node_prob[i], 0.0f, 1.0f);
+            g.clen    = g_clen;
+            const float fp = (g_freq >= 2 && g_tot > 0) ? ((float)g_freq + 1.0f) / ((float)g_tot + 2.0f) : 0.0f;
+            float cp = g.d1_prob;
+            for (int d = 0; d < g_clen; ++d) {
+                g.chain[d] = g_chain[d];
+                float r = model.rate(g_mlen, d, 3);
+                if (d == 0 && fp > 0.0f) r = std::max(r, 0.5f * r + 0.5f * fp);
+                cp *= std::clamp(r, 0.0f, 1.0f);
+                g.joint[d] = cp;
+            }
+        }
+    }
+
+    if (clen <= 0 && n_grafts == 0) {
         out = df_in;
         out.n_nodes = std::min(df_in.n_nodes, max_nodes);
         return;
     }
 
     // Empirical-Bayes frequency prior from Splash-SAM outgoing count (c + 1) / (total + 2)
-    const float freq_prior = (lookup.match_freq() >= 2 && lookup.match_total() > 0)
+    const float freq_prior = (clen > 0 && lookup.match_freq() >= 2 && lookup.match_total() > 0)
         ? ((float)lookup.match_freq() + 1.0f) / ((float)lookup.match_total() + 2.0f)
         : 0.0f;
 
@@ -556,12 +691,14 @@ inline void fuse_suffix_into_muse_tree(const MuseTreePlan& df_in,
         df_cur = next_df;
     }
 
-    trace_out.active    = true;
-    trace_out.match_len = mlen;
-    trace_out.chain_len = clen;
-    for (int d = 0; d < clen; ++d) {
-        trace_out.chain[d] = chain[d];
-        trace_out.agree[d] = agreements[d];
+    if (clen > 0) {
+        trace_out.active    = true;
+        trace_out.match_len = mlen;
+        trace_out.chain_len = clen;
+        for (int d = 0; d < clen; ++d) {
+            trace_out.chain[d] = chain[d];
+            trace_out.agree[d] = agreements[d];
+        }
     }
 
     out = MuseTreePlan{};
@@ -583,6 +720,11 @@ inline void fuse_suffix_into_muse_tree(const MuseTreePlan& df_in,
     chain_to_out[0] = 0;
     int next_chain_d = 0;
 
+    int8_t graft_to_out[4][13];
+    int    next_graft_d[4] = {0, 0, 0, 0};
+    for (int g = 0; g < 4; ++g)
+        for (int j = 0; j < 13; ++j) graft_to_out[g][j] = -1;
+
     auto find_child = [&](int out_parent, int32_t tok) -> int {
         for (int i = out_parent + 1; i < out.n_nodes; ++i) {
             if (out.parent[i] == out_parent && out.tok[i] == tok) return i;
@@ -591,6 +733,14 @@ inline void fuse_suffix_into_muse_tree(const MuseTreePlan& df_in,
     };
 
     while (out.n_nodes < max_nodes) {
+        // Bind any newly materialized root child to matching Depth-1 SAM graft
+        for (int g = 0; g < n_grafts; ++g) {
+            if (graft_to_out[g][0] < 0) {
+                const int d1_node = find_child(0, grafts[g].d1_tok);
+                if (d1_node >= 0) graft_to_out[g][0] = static_cast<int8_t>(d1_node);
+            }
+        }
+
         int   best_df_i = -1;
         float best_df_p = -1.0f;
         for (int i = 1; i < df_in.n_nodes; ++i) {
@@ -620,9 +770,34 @@ inline void fuse_suffix_into_muse_tree(const MuseTreePlan& df_in,
             break;
         }
 
-        if (best_df_i < 0 && chain_parent_out < 0) break;
+        int   best_g = -1;
+        float best_gp = -1.0f;
+        int   best_g_parent = -1;
+        for (int g = 0; g < n_grafts; ++g) {
+            int& gd = next_graft_d[g];
+            while (gd < grafts[g].clen && (gd + 2) <= max_depth) {
+                const int gp = graft_to_out[g][gd];
+                if (gp < 0) break;
+                const int existing = find_child(gp, grafts[g].chain[gd]);
+                if (existing >= 0) {
+                    out.node_prob[existing] = std::max(out.node_prob[existing], grafts[g].joint[gd]);
+                    out.src[existing] |= 2;
+                    graft_to_out[g][gd + 1] = static_cast<int8_t>(existing);
+                    ++gd;
+                    continue;
+                }
+                if (grafts[g].joint[gd] > best_gp) {
+                    best_gp       = grafts[g].joint[gd];
+                    best_g        = g;
+                    best_g_parent = gp;
+                }
+                break;
+            }
+        }
 
-        if (chain_parent_out >= 0 && chain_p >= best_df_p) {
+        if (best_df_i < 0 && chain_parent_out < 0 && best_g < 0) break;
+
+        if (chain_parent_out >= 0 && chain_p >= best_df_p && chain_p >= best_gp) {
             const int32_t tok = chain[next_chain_d];
             const int idx = out.n_nodes++;
             out.tok[idx]       = tok;
@@ -642,6 +817,27 @@ inline void fuse_suffix_into_muse_tree(const MuseTreePlan& df_in,
                 }
             }
             ++next_chain_d;
+        } else if (best_g >= 0 && out.n_nodes >= 12 && best_gp >= best_df_p) {
+            const int gd = next_graft_d[best_g];
+            const int32_t tok = grafts[best_g].chain[gd];
+            const int idx = out.n_nodes++;
+            out.tok[idx]       = tok;
+            out.parent[idx]    = static_cast<int8_t>(best_g_parent);
+            out.depth[idx]     = out.depth[best_g_parent] + 1;
+            out.anc_mask[idx]  = out.anc_mask[best_g_parent] | (1ULL << idx);
+            out.node_prob[idx] = best_gp;
+            out.cand_idx[idx]  = -1;
+            out.src[idx]       = 2;
+            graft_to_out[best_g][gd + 1] = static_cast<int8_t>(idx);
+            for (int i = 1; i < df_in.n_nodes; ++i) {
+                if (df_to_out[i] < 0 && df_in.parent[i] >= 0 &&
+                    df_to_out[df_in.parent[i]] == best_g_parent && df_in.tok[i] == tok) {
+                    df_to_out[i] = static_cast<int8_t>(idx);
+                    out.node_prob[idx] = std::max(out.node_prob[idx], std::clamp(df_in.node_prob[i], 0.0f, 1.0f));
+                    out.src[idx] |= 1;
+                }
+            }
+            ++next_graft_d[best_g];
         } else {
             const int op = df_to_out[df_in.parent[best_df_i]];
             const int existing = find_child(op, df_in.tok[best_df_i]);
@@ -679,7 +875,7 @@ inline int pick_muse_tree_width(const MuseTreePlan& plan,
     auto cal_p = [&](int i) -> double {
         const double p = std::clamp((double)plan.node_prob[i], 0.0, 1.0);
         if (i < 16 || (plan.src[i] & 2) != 0) return p;
-        return (i < 32) ? (0.55 * p) : (0.35 * p);
+        return (i < 32) ? (g_tree_cal32 * p) : (g_tree_cal48 * p);
     };
     double e16 = 1.0;
     for (int i = 1; i < 16 && i < plan.n_nodes; ++i) e16 += cal_p(i);
@@ -819,6 +1015,97 @@ inline TreeVerifyResult verify_tree_stochastic(
             } else {
                 res.bonus_tok = last_nz;
             }
+        } else {
+            res.bonus_tok = pick;
+        }
+        break;
+    }
+    return res;
+}
+
+// Sparse Top-K (K <= 256) zero-stall exact target distribution (sorted by ascending token id!)
+struct SparseProbDist {
+    static constexpr int kMaxK = 256;
+    int     n = 0;
+    int32_t id[kMaxK];
+    float   p[kMaxK];
+
+    float lookup(int32_t tok) const {
+        int lo = 0, hi = n - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >> 1;
+            int32_t mid_id = id[mid];
+            if (mid_id == tok) return p[mid];
+            if (mid_id < tok) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        return 0.0f;
+    }
+};
+
+// Mathematically 100.000% identical to verify_tree_stochastic over full [kVocab] when support <= 256!
+inline TreeVerifyResult verify_tree_stochastic_sparse(
+    const MuseTreePlan& plan,
+    int active_n,
+    const std::function<void(int node_idx, SparseProbDist& dist)>& get_sparse_probs,
+    const std::function<float()>& next_u01) {
+
+    TreeVerifyResult res{};
+    res.accept_nodes[0] = 0;
+    int cur = 0;
+    int children[kMaxTreeNodes];
+    SparseProbDist dist;
+
+    while (true) {
+        get_sparse_probs(cur, dist);
+
+        int n_ch = 0;
+        for (int i = cur + 1; i < active_n; ++i) {
+            if (plan.parent[i] == cur) children[n_ch++] = i;
+        }
+
+        const double u = static_cast<double>(next_u01());
+        double cdf = 0.0;
+        int matched = -1;
+        for (int j = 0; j < n_ch; ++j) {
+            const int cid = children[j];
+            const double pv = static_cast<double>(dist.lookup(plan.tok[cid]));
+            cdf += pv;
+            if (u < cdf) {
+                matched = cid;
+                break;
+            }
+        }
+
+        if (matched >= 0) {
+            res.accept_toks[res.n_accept] = plan.tok[matched];
+            ++res.n_accept;
+            res.accept_nodes[res.n_accept] = matched;
+            cur = matched;
+            continue;
+        }
+
+        // Zero out children in ascending-id sparse support and continue exact inverse-CDF walk!
+        for (int j = 0; j < n_ch; ++j) {
+            const int32_t ctok = plan.tok[children[j]];
+            for (int i = 0; i < dist.n; ++i) {
+                if (dist.id[i] == ctok) { dist.p[i] = 0.0f; break; }
+            }
+        }
+        int32_t pick = -1;
+        int32_t last_nz = -1;
+        for (int i = 0; i < dist.n; ++i) {
+            const float pv = dist.p[i];
+            if (pv > 0.0f) {
+                last_nz = dist.id[i];
+                cdf += static_cast<double>(pv);
+                if (u < cdf) { pick = dist.id[i]; break; }
+            }
+        }
+        if (pick < 0) {
+            if (last_nz >= 0) res.bonus_tok = last_nz;
+            else if (n_ch > 0) res.bonus_tok = plan.tok[children[n_ch - 1]];
+            else res.bonus_tok = (dist.n > 0) ? dist.id[0] : 0;
         } else {
             res.bonus_tok = pick;
         }

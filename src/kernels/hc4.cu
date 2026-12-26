@@ -2341,13 +2341,19 @@ __global__ void k_hc4_inject_weights_1pass(const __nv_bfloat16* __restrict__ xn,
     }
 }
 
-// Vectorized uint4 HC4 residual injection: 256 threads * 1 uint4 = 2048 elems!
+// Vectorized uint4 HC4 residual injection (+ optional inline rank-2 orthogonal subspace projection): 256 threads * 1 uint4 = 2048 elems!
 __global__ void k_hc4_inject_add(__nv_bfloat16* __restrict__ hyper,
                                  const __nv_bfloat16* __restrict__ block_out,
                                  const float* __restrict__ inject_w,
-                                 int T) {
+                                 int T,
+                                 const float* __restrict__ abl_u0,
+                                 const float* __restrict__ abl_u1,
+                                 float abl_a0,
+                                 float abl_a1) {
     const int t = blockIdx.x;
     if (t >= T) return;
+    const int tx = threadIdx.x;
+    const int lane = tx & 31, wid = tx >> 5;
     const float w[4] = {
         inject_w[(size_t)t * kHC + 0],
         inject_w[(size_t)t * kHC + 1],
@@ -2355,15 +2361,44 @@ __global__ void k_hc4_inject_add(__nv_bfloat16* __restrict__ hyper,
         inject_w[(size_t)t * kHC + 3],
     };
 
-    const uint4 bv = __ldg(reinterpret_cast<const uint4*>(block_out + (size_t)t * kHidden) + threadIdx.x);
+    const uint4 bv = __ldg(reinterpret_cast<const uint4*>(block_out + (size_t)t * kHidden) + tx);
     const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&bv);
     float2 bf0 = __bfloat1622float2(bp[0]), bf1 = __bfloat1622float2(bp[1]);
     float2 bf2 = __bfloat1622float2(bp[2]), bf3 = __bfloat1622float2(bp[3]);
 
+    __shared__ float sm_abl[2][8];
+    if (abl_u0 && abl_u1) {
+        const float4* u0p = reinterpret_cast<const float4*>(abl_u0) + tx * 2;
+        const float4* u1p = reinterpret_cast<const float4*>(abl_u1) + tx * 2;
+        const float4 a0 = __ldg(u0p + 0), a1 = __ldg(u0p + 1);
+        const float4 g0 = __ldg(u1p + 0), g1 = __ldg(u1p + 1);
+        float d0 = fmaf(bf0.x, a0.x, fmaf(bf0.y, a0.y, fmaf(bf1.x, a0.z, fmaf(bf1.y, a0.w,
+                   fmaf(bf2.x, a1.x, fmaf(bf2.y, a1.y, fmaf(bf3.x, a1.z, bf3.y * a1.w)))))));
+        float d1 = fmaf(bf0.x, g0.x, fmaf(bf0.y, g0.y, fmaf(bf1.x, g0.z, fmaf(bf1.y, g0.w,
+                   fmaf(bf2.x, g1.x, fmaf(bf2.y, g1.y, fmaf(bf3.x, g1.z, bf3.y * g1.w)))))));
+        d0 = warp_reduce_sum(d0);
+        d1 = warp_reduce_sum(d1);
+        if (lane == 0) { sm_abl[0][wid] = d0; sm_abl[1][wid] = d1; }
+        __syncthreads();
+        if (wid == 0) {
+            float v0 = warp_reduce_sum((lane < 8) ? sm_abl[0][lane] : 0.0f);
+            float v1 = warp_reduce_sum((lane < 8) ? sm_abl[1][lane] : 0.0f);
+            if (lane == 0) { sm_abl[0][0] = -abl_a0 * v0; sm_abl[1][0] = -abl_a1 * v1; }
+        }
+        __syncthreads();
+        const float c0 = sm_abl[0][0], c1 = sm_abl[1][0];
+        __nv_bfloat162 p0 = __floats2bfloat162_rn(fmaf(c1, g0.x, fmaf(c0, a0.x, bf0.x)), fmaf(c1, g0.y, fmaf(c0, a0.y, bf0.y)));
+        __nv_bfloat162 p1 = __floats2bfloat162_rn(fmaf(c1, g0.z, fmaf(c0, a0.z, bf1.x)), fmaf(c1, g0.w, fmaf(c0, a0.w, bf1.y)));
+        __nv_bfloat162 p2 = __floats2bfloat162_rn(fmaf(c1, g1.x, fmaf(c0, a1.x, bf2.x)), fmaf(c1, g1.y, fmaf(c0, a1.y, bf2.y)));
+        __nv_bfloat162 p3 = __floats2bfloat162_rn(fmaf(c1, g1.z, fmaf(c0, a1.z, bf3.x)), fmaf(c1, g1.w, fmaf(c0, a1.w, bf3.y)));
+        bf0 = __bfloat1622float2(p0); bf1 = __bfloat1622float2(p1);
+        bf2 = __bfloat1622float2(p2); bf3 = __bfloat1622float2(p3);
+    }
+
     __nv_bfloat16* hy = hyper + (size_t)t * kHCDim;
 #pragma unroll
     for (int s = 0; s < kHC; ++s) {
-        uint4* hp = reinterpret_cast<uint4*>(hy + s * kHidden) + threadIdx.x;
+        uint4* hp = reinterpret_cast<uint4*>(hy + s * kHidden) + tx;
         uint4 hv = *hp;
         __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&hv);
         float2 f0 = __bfloat1622float2(p[0]), f1 = __bfloat1622float2(p[1]);
@@ -8201,8 +8236,15 @@ void hc4_inject_add(__nv_bfloat16* hyper,
                     const __nv_bfloat16* block_out,
                     const float* inject_w,
                     int T,
-                    cudaStream_t stream) {
-    k_hc4_inject_add<<<T, 256, 0, stream>>>(hyper, block_out, inject_w, T);
+                    cudaStream_t stream,
+                    const AblateSubspace* ablate) {
+    if (T <= 0) return;
+    k_hc4_inject_add<<<T, 256, 0, stream>>>(
+        hyper, block_out, inject_w, T,
+        ablate ? ablate->u0 : nullptr,
+        ablate ? ablate->u1 : nullptr,
+        ablate ? ablate->alpha0 : 0.0f,
+        ablate ? ablate->alpha1 : 0.0f);
 }
 
 void hc4_inject_add_and_norm(__nv_bfloat16* hyper,

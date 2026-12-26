@@ -40,7 +40,8 @@ Shared environment overrides:
                             24576 for Dual-Thor PP=2 8x262K; 24870 for Muse 1x1M BF16 KV)
 
 Qwen4-35B-A3B overrides (Single-Thor & Dual-Thor PP=2):
-  PICO_MODEL_DIR, PICO_DFLASH2_DIR, PICO_LORA_DIR, PICO_MAX_SLOTS (default 4 single / 8 PP=2),
+  PICO_MODEL_DIR, PICO_DFLASH2_DIR, PICO_QWEN4_SUBSPACE (or PICO_SUBSPACE),
+  PICO_QWEN4_SUBSPACE_ALPHA, PICO_MAX_SLOTS (default 4 single / 8 PP=2),
   PICO_MAX_CONTEXT (default 262144), PICO_KV_RAM_CACHE_GB, PICO_PLE_CACHE_MB
 
 Dual-Thor PP=2 interconnect overrides (--qwen4-pp1 / --qwen4-pp2):
@@ -102,7 +103,7 @@ if [[ "$ENGINE" == "qwen4" ]]; then
     UNIT_DESC="pico-thor Qwen4 (Single-Thor C++20 Qwen4-35B-A3B-NVFP4 + DFlash2-Agent + HTTP/Web UI on Thor sm_110a)"
     MODEL_DIR="${PICO_MODEL_DIR:-$ROOT_DIR/models/Qwen4-35B-A3B-NVFP4}"
     DFLASH2_DIR="$(resolve_dflash2_dir)"
-    LORA_DIR="${PICO_LORA_DIR:-}"
+    SUBSPACE_PATH="${PICO_QWEN4_SUBSPACE:-${PICO_SUBSPACE:-}}"
     DENSE_DTYPE="${PICO_DENSE_DTYPE:-fp8}"
     KV_DTYPE="${PICO_KV_DTYPE:-fp8}"
     MAX_SLOTS="${PICO_MAX_SLOTS:-4}"
@@ -118,7 +119,7 @@ elif [[ "$ENGINE" == "qwen4-pp1" ]]; then
     UNIT_DESC="pico-thor Qwen4 PP=2 Stage 1 Worker (L0..20 + PLE + Zero-Copy Wire Codec on Thor sm_110a)"
     MODEL_DIR="${PICO_MODEL_DIR:-$ROOT_DIR/models/Qwen4-35B-A3B-NVFP4}"
     DFLASH2_DIR=""
-    LORA_DIR="${PICO_LORA_DIR:-}"
+    SUBSPACE_PATH="${PICO_QWEN4_SUBSPACE:-${PICO_SUBSPACE:-}}"
     DENSE_DTYPE="${PICO_DENSE_DTYPE:-fp8}"
     KV_DTYPE="${PICO_KV_DTYPE:-fp8}"
     MAX_SLOTS="${PICO_MAX_SLOTS:-8}"
@@ -134,7 +135,7 @@ elif [[ "$ENGINE" == "qwen4-pp2" ]]; then
     UNIT_DESC="pico-thor Qwen4 PP=2 Stage 2 Head (L21..39 + 27L ViT + DFlash2-Agent + Zero-Copy HTTP/Web UI on Thor sm_110a)"
     MODEL_DIR="${PICO_MODEL_DIR:-$ROOT_DIR/models/Qwen4-35B-A3B-NVFP4}"
     DFLASH2_DIR="$(resolve_dflash2_dir)"
-    LORA_DIR="${PICO_LORA_DIR:-}"
+    SUBSPACE_PATH="${PICO_QWEN4_SUBSPACE:-${PICO_SUBSPACE:-}}"
     DENSE_DTYPE="${PICO_DENSE_DTYPE:-fp8}"
     KV_DTYPE="${PICO_KV_DTYPE:-fp8}"
     MAX_SLOTS="${PICO_MAX_SLOTS:-8}"
@@ -211,8 +212,11 @@ if [[ "$ENGINE" == "qwen4" || "$ENGINE" == "qwen4-pp1" || "$ENGINE" == "qwen4-pp
     if [[ "$ENGINE" != "qwen4-pp1" && -n "$DFLASH2_DIR" && -d "$DFLASH2_DIR" ]]; then
         ENV_LINES+=("Environment=PICO_DFLASH2_DIR=${DFLASH2_DIR}")
     fi
-    if [[ -n "$LORA_DIR" && -e "$LORA_DIR" ]]; then
-        ENV_LINES+=("Environment=PICO_LORA_DIR=${LORA_DIR}")
+    if [[ -n "$SUBSPACE_PATH" && ( -f "$SUBSPACE_PATH" || "$SUBSPACE_PATH" == "none" || "$SUBSPACE_PATH" == "off" ) ]]; then
+        ENV_LINES+=("Environment=PICO_QWEN4_SUBSPACE=${SUBSPACE_PATH}")
+    fi
+    if [[ -n "${PICO_QWEN4_SUBSPACE_ALPHA:-${PICO_SUBSPACE_ALPHA:-}}" ]]; then
+        ENV_LINES+=("Environment=PICO_QWEN4_SUBSPACE_ALPHA=${PICO_QWEN4_SUBSPACE_ALPHA:-${PICO_SUBSPACE_ALPHA}}")
     fi
     if [[ -n "${PICO_KV_RAM_CACHE_GB:-}" ]]; then
         ENV_LINES+=("Environment=PICO_KV_RAM_CACHE_GB=${PICO_KV_RAM_CACHE_GB}")

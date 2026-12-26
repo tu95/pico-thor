@@ -437,18 +437,11 @@ void Engine::forward_pp(int stage,
             g_pp_meter.mark("end", stream_main_);
             attn_mixed_ready = true;
         } else {
-            if (lw.has_ablate) {
-                g_pp_meter.mark("hc4_ablate_subspace", stream_main_);
-                hc4_ablate_subspace(ws_block_out_.as<__nv_bfloat16>(),
-                                    lw.ablate.u0, lw.ablate.u1,
-                                    lw.ablate.alpha0, lw.ablate.alpha1,
-                                    T, stream_main_);
-                g_pp_meter.mark("end", stream_main_);
-            }
             g_pp_meter.mark("hc4_inject_add", stream_main_);
             hc4_inject_add(cur_hyper,
                            ws_block_out_.as<__nv_bfloat16>(),
-                           ws_inject_w_.as<float>(), T, stream_main_);
+                           ws_inject_w_.as<float>(), T, stream_main_,
+                           lw.has_ablate ? &lw.ablate : nullptr);
             g_pp_meter.mark("end", stream_main_);
             attn_mixed_ready = false;
             attn_mixed_preamax = false;
@@ -787,18 +780,11 @@ struct PpImpl {
                 g_pp_meter.mark("end", e.stream_main_);
                 attn_mixed_ready = true;
             } else {
-                if (lw.has_ablate) {
-                    g_pp_meter.mark("hc4_ablate_subspace", e.stream_main_);
-                    hc4_ablate_subspace(e.ws_block_out_.as<__nv_bfloat16>(),
-                                        lw.ablate.u0, lw.ablate.u1,
-                                        lw.ablate.alpha0, lw.ablate.alpha1,
-                                        T_tot, e.stream_main_);
-                    g_pp_meter.mark("end", e.stream_main_);
-                }
                 g_pp_meter.mark("hc4_inject_add", e.stream_main_);
                 hc4_inject_add(e.ws_hyper_.as<__nv_bfloat16>(),
                                e.ws_block_out_.as<__nv_bfloat16>(),
-                               e.ws_inject_w_.as<float>(), T_tot, e.stream_main_);
+                               e.ws_inject_w_.as<float>(), T_tot, e.stream_main_,
+                               lw.has_ablate ? &lw.ablate : nullptr);
                 g_pp_meter.mark("end", e.stream_main_);
                 attn_mixed_ready = false;
             }

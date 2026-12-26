@@ -43,7 +43,8 @@ PP_WIRE_MODE="${PICO_PP_WIRE_MODE:-gpu}"
 
 MODEL_DIR="${PICO_MODEL_DIR:-$ROOT_DIR/models/Qwen4-35B-A3B-NVFP4}"
 DFLASH2_DIR="${PICO_DFLASH2_DIR:-}"
-LORA_DIR="${PICO_LORA_DIR:-}"
+SUBSPACE_PATH="${PICO_QWEN4_SUBSPACE:-${PICO_SUBSPACE:-}}"
+SUBSPACE_ALPHA="${PICO_QWEN4_SUBSPACE_ALPHA:-${PICO_SUBSPACE_ALPHA:-}}"
 DENSE_DTYPE="${PICO_DENSE_DTYPE:-fp8}"
 KV_DTYPE="${PICO_KV_DTYPE:-fp8}"
 MAX_SLOTS="${PICO_MAX_SLOTS:-8}"
@@ -70,7 +71,8 @@ while [[ $# -gt 0 ]]; do
         --pp-wire-mode)     PP_WIRE_MODE="$2"; shift 2 ;;
         --model)            MODEL_DIR="$2"; shift 2 ;;
         --dflash2)          DFLASH2_DIR="$2"; shift 2 ;;
-        --lora)             LORA_DIR="$2"; shift 2 ;;
+        --subspace)         SUBSPACE_PATH="$2"; shift 2 ;;
+        --subspace-alpha)   SUBSPACE_ALPHA="$2"; shift 2 ;;
         --max-slots)        MAX_SLOTS="$2"; shift 2 ;;
         --max-context)      MAX_CONTEXT="$2"; shift 2 ;;
         --host)             HOST="$2"; shift 2 ;;
@@ -96,7 +98,8 @@ Options (also configurable via PICO_PP_* / PICO_* env vars):
   --pp-wire-mode MODE      gpu (default, 0-bit lossless + MSG_ZEROCOPY) | raw | cpu
   --model DIR              Qwen4-35B-A3B-NVFP4 directory (default: ./models/Qwen4-35B-A3B-NVFP4)
   --dflash2 DIR            Qwen4-35B-A3B-DFlash2-Agent directory (Stage 2 only)
-  --lora DIR               Optional Uncensored LoRA directory (must match on both nodes if used)
+  --subspace FILE          Optional 421 KiB LoRA-free rank-2 subspace file (auto-detected in MODEL_DIR; must match on both nodes)
+  --subspace-alpha F       Optional subspace projection strength multiplier (default: 1.0)
   --max-slots N            Concurrent slots 1..8 (default: 8 = 8x262K across 2 Thors)
   --max-context N          Max context per slot (default: 262144)
   --host ADDR / --port N   Stage 2 HTTP/SSE/WebUI bind host & port (default: 0.0.0.0:8000)
@@ -129,8 +132,18 @@ COMMON_ARGS=(
     --max-context "$MAX_CONTEXT"
 )
 
-if [[ -n "$LORA_DIR" ]]; then
-    COMMON_ARGS+=(--lora "$LORA_DIR")
+if [[ -z "$SUBSPACE_PATH" ]]; then
+    if [[ -f "$MODEL_DIR/abliteration_edit.safetensors" ]]; then
+        SUBSPACE_PATH="$MODEL_DIR/abliteration_edit.safetensors"
+    elif [[ -f "$ROOT_DIR/models/qwen4-abliteration_edit.safetensors" ]]; then
+        SUBSPACE_PATH="$ROOT_DIR/models/qwen4-abliteration_edit.safetensors"
+    fi
+fi
+if [[ -n "$SUBSPACE_PATH" && "$SUBSPACE_PATH" != "none" && "$SUBSPACE_PATH" != "off" ]]; then
+    COMMON_ARGS+=(--subspace "$SUBSPACE_PATH")
+fi
+if [[ -n "$SUBSPACE_ALPHA" ]]; then
+    COMMON_ARGS+=(--subspace-alpha "$SUBSPACE_ALPHA")
 fi
 
 if [[ "$PP_STAGE" == "1" ]]; then

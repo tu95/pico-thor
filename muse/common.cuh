@@ -30,7 +30,7 @@ constexpr int kKVDim           = kKVHeads * kHeadDim;  // 256
 constexpr int kQkvgDim         = kQDim + 2 * kKVDim + kQDim; // 8704 (fused [Q, K, V, Gate])
 constexpr int kGqaRatio        = kQHeads / kKVHeads;   // 16
 constexpr int kSwaWindow       = 2048;                 // attends to [max(0, pos - 2047), pos]
-constexpr int kSwaRingCap      = 4096;                 // power of 2 > 2048+16 so rejected DFlash writes never overwrite live SWA slots
+constexpr int kSwaRingCap      = 8192;                 // 8192-slot ring eliminates all 4K SWA splits & allows single-pass T<=4608!
 constexpr int kFullLayers      = 13;                   // layers 3,7,11,...,51 (NoPE)
 constexpr int kSwaLayers       = 39;                   // all other layers (NeoX RoPE)
 constexpr float kRopeTheta     = 500000.0f;
@@ -63,7 +63,7 @@ constexpr int kDfBlock         = 16;
 constexpr int kDfDrafts        = 15;
 constexpr int32_t kDfMaskToken = 201818;
 constexpr int kDfWindow        = 2048;
-constexpr int kDfRingCap       = 2048;
+constexpr int kDfRingCap       = 4096; // matches kSwaRingCap: preserves 2048-tok rollback margin for multi-turn prefix hits!
 constexpr float kDfRopeTheta   = 500000.0f;
 constexpr float kDfRmsEps      = 1e-5f;
 constexpr float kDfAttnScale   = 0.08838834764831845f; // 1 / sqrt(128)

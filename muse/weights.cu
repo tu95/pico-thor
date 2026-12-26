@@ -82,19 +82,77 @@ bool MuseWeights::load_nvfp4(const pico::SafetensorsRepo& repo,
                              bool load_input_scale,
                              bool pre_swizzle,
                              std::string& err) {
-    const pico::TensorEntry* tw  = repo.find(prefix + ".weight");
+    const pico::TensorEntry* tw = repo.find(prefix + ".weight");
+    if (!tw) {
+        err = "Missing weight tensor for: " + prefix;
+        return false;
+    }
+    if (tw->shape.size() != 2) {
+        err = "Unexpected non-2D weight shape for: " + prefix;
+        return false;
+    }
+
+    // Native BF16 path (zero-loss: embed_tokens, lm_head, DFlash-2 in mixed-precision checkpoints)
+    if (tw->dtype == pico::DType::BF16) {
+        out.fmt    = WeightFormat::BF16;
+        out.N      = static_cast<int>(tw->shape[0]);
+        out.K      = static_cast<int>(tw->shape[1]);
+        out.scale2 = 1.0f;
+        std::vector<uint8_t> h_raw(tw->nbytes);
+        if (!repo.read_tensor_raw(*tw, h_raw.data(), err)) return false;
+        out.bf16 = static_cast<__nv_bfloat16*>(alloc_gpu(tw->nbytes));
+        CUDA_CHECK(cudaMemcpy(out.bf16, h_raw.data(), tw->nbytes, cudaMemcpyHostToDevice));
+        out.bf16_cache = out.bf16;
+        return true;
+    }
+
+    // Native 128x128 Block-wise FP8 E4M3 path (zero-loss: Coder393 FP8_PB_WO Attention)
+    if (tw->dtype == pico::DType::F8_E4M3) {
+        const pico::TensorEntry* tsi = repo.find(prefix + ".weight_scale_inv");
+        if (!tsi) {
+            err = "Missing weight_scale_inv for FP8 tensor: " + prefix;
+            return false;
+        }
+        out.fmt    = WeightFormat::FP8_BLOCK128;
+        out.N      = static_cast<int>(tw->shape[0]);
+        out.K      = static_cast<int>(tw->shape[1]);
+        out.scale2 = 1.0f;
+        if ((out.N % 128) != 0 || (out.K % 128) != 0) {
+            err = "FP8_BLOCK128 shape not 128-aligned for: " + prefix;
+            return false;
+        }
+        const int nb = out.N / 128;
+        const int kb = out.K / 128;
+        if (tsi->shape.size() != 2 || tsi->shape[0] != nb || tsi->shape[1] != kb) {
+            err = "Unexpected FP8 weight_scale_inv shape for: " + prefix;
+            return false;
+        }
+        std::vector<uint8_t> h_fp8(tw->nbytes);
+        if (!repo.read_tensor_raw(*tw, h_fp8.data(), err)) return false;
+        out.fp8 = static_cast<uint8_t*>(alloc_gpu(tw->nbytes));
+        CUDA_CHECK(cudaMemcpy(out.fp8, h_fp8.data(), tw->nbytes, cudaMemcpyHostToDevice));
+
+        std::vector<float> h_si;
+        if (!repo.read_tensor_f32(*tsi, h_si, err)) return false;
+        out.fp8_scale_inv = static_cast<float*>(alloc_gpu(h_si.size() * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(out.fp8_scale_inv, h_si.data(), h_si.size() * sizeof(float), cudaMemcpyHostToDevice));
+        return true;
+    }
+
+    // Native ModelOpt NVFP4 path (U8 packed E2M1 + FP8 E4M3 group-16 scales + F32 scale2)
     const pico::TensorEntry* ts  = repo.find(prefix + ".weight_scale");
     const pico::TensorEntry* ts2 = repo.find(prefix + ".weight_scale_2");
-    if (!tw || !ts || !ts2) {
-        err = "Missing NVFP4 triplet for: " + prefix;
+    if (!ts || !ts2) {
+        err = "Missing NVFP4 scales for: " + prefix;
         return false;
     }
-    if (tw->shape.size() != 2 || tw->dtype != pico::DType::U8) {
-        err = "Unexpected NVFP4 weight shape/dtype for: " + prefix;
+    if (tw->dtype != pico::DType::U8) {
+        err = "Unexpected NVFP4 weight dtype for: " + prefix;
         return false;
     }
-    out.N = static_cast<int>(tw->shape[0]);
-    out.K = static_cast<int>(tw->shape[1] * 2);
+    out.fmt = WeightFormat::NVFP4;
+    out.N   = static_cast<int>(tw->shape[0]);
+    out.K   = static_cast<int>(tw->shape[1] * 2);
     const int KB = out.K / 16;
     if (ts->shape.size() != 2 || ts->shape[0] != out.N || ts->shape[1] != KB) {
         err = "Unexpected NVFP4 scale shape for: " + prefix;
@@ -144,6 +202,92 @@ bool MuseWeights::load_nvfp4_fused_n(const pico::SafetensorsRepo& repo,
                                      const std::vector<std::string>& prefixes,
                                      Nvfp4Mat& out, bool pre_swizzle, std::string& err) {
     const size_t n_parts = prefixes.size();
+    const pico::TensorEntry* tw0 = repo.find(prefixes[0] + ".weight");
+    if (!tw0 || tw0->shape.size() != 2) {
+        err = "Missing/invalid weight in fused for: " + prefixes[0];
+        return false;
+    }
+
+    // Native BF16 fused concatenation along N (DFlash-2 BF16 qkv_proj)
+    if (tw0->dtype == pico::DType::BF16) {
+        int total_N = 0, K = static_cast<int>(tw0->shape[1]);
+        size_t total_b = 0;
+        std::vector<const pico::TensorEntry*> tws(n_parts);
+        for (size_t i = 0; i < n_parts; ++i) {
+            tws[i] = repo.find(prefixes[i] + ".weight");
+            if (!tws[i] || tws[i]->dtype != pico::DType::BF16 || tws[i]->shape.size() != 2 ||
+                static_cast<int>(tws[i]->shape[1]) != K) {
+                err = "BF16 fused shape/dtype mismatch for: " + prefixes[i];
+                return false;
+            }
+            total_N += static_cast<int>(tws[i]->shape[0]);
+            total_b += tws[i]->nbytes;
+        }
+        std::vector<uint8_t> h_raw(total_b);
+        size_t off = 0;
+        for (size_t i = 0; i < n_parts; ++i) {
+            if (!repo.read_tensor_raw(*tws[i], h_raw.data() + off, err)) return false;
+            off += tws[i]->nbytes;
+        }
+        out.fmt    = WeightFormat::BF16;
+        out.N      = total_N;
+        out.K      = K;
+        out.scale2 = 1.0f;
+        out.bf16   = static_cast<__nv_bfloat16*>(alloc_gpu(total_b));
+        CUDA_CHECK(cudaMemcpy(out.bf16, h_raw.data(), total_b, cudaMemcpyHostToDevice));
+        out.bf16_cache = out.bf16;
+        return true;
+    }
+
+    // Native FP8_BLOCK128 fused concatenation along N (Coder393 qkvg_proj: 4096+256+256+4096)
+    if (tw0->dtype == pico::DType::F8_E4M3) {
+        int total_N = 0, K = static_cast<int>(tw0->shape[1]);
+        if ((K % 128) != 0) {
+            err = "FP8_BLOCK128 fused K not 128-aligned for: " + prefixes[0];
+            return false;
+        }
+        const int kb = K / 128;
+        size_t total_fp8_b = 0;
+        std::vector<const pico::TensorEntry*> tws(n_parts), tsis(n_parts);
+        for (size_t i = 0; i < n_parts; ++i) {
+            tws[i]  = repo.find(prefixes[i] + ".weight");
+            tsis[i] = repo.find(prefixes[i] + ".weight_scale_inv");
+            if (!tws[i] || !tsis[i] || tws[i]->dtype != pico::DType::F8_E4M3 || tws[i]->shape.size() != 2) {
+                err = "FP8 fused missing/dtype mismatch for: " + prefixes[i];
+                return false;
+            }
+            int ni = static_cast<int>(tws[i]->shape[0]);
+            int ki = static_cast<int>(tws[i]->shape[1]);
+            if (ki != K || (ni % 128) != 0 || tsis[i]->shape.size() != 2 ||
+                tsis[i]->shape[0] != ni / 128 || tsis[i]->shape[1] != kb) {
+                err = "FP8 fused shape mismatch for: " + prefixes[i];
+                return false;
+            }
+            total_N     += ni;
+            total_fp8_b += tws[i]->nbytes;
+        }
+        std::vector<uint8_t> h_fp8(total_fp8_b);
+        std::vector<float>   h_si;
+        h_si.reserve((size_t)(total_N / 128) * kb);
+        size_t foff = 0;
+        for (size_t i = 0; i < n_parts; ++i) {
+            if (!repo.read_tensor_raw(*tws[i], h_fp8.data() + foff, err)) return false;
+            foff += tws[i]->nbytes;
+            std::vector<float> si_part;
+            if (!repo.read_tensor_f32(*tsis[i], si_part, err)) return false;
+            h_si.insert(h_si.end(), si_part.begin(), si_part.end());
+        }
+        out.fmt           = WeightFormat::FP8_BLOCK128;
+        out.N             = total_N;
+        out.K             = K;
+        out.scale2        = 1.0f;
+        out.fp8           = static_cast<uint8_t*>(alloc_gpu(total_fp8_b));
+        out.fp8_scale_inv = static_cast<float*>(alloc_gpu(h_si.size() * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(out.fp8, h_fp8.data(), total_fp8_b, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(out.fp8_scale_inv, h_si.data(), h_si.size() * sizeof(float), cudaMemcpyHostToDevice));
+        return true;
+    }
+
     int total_N = 0, K = 0;
     float ref_s2 = 0.0f;
     size_t total_cb = 0, total_sb = 0;
@@ -182,10 +326,11 @@ bool MuseWeights::load_nvfp4_fused_n(const pico::SafetensorsRepo& repo,
         coff += tws[i]->nbytes;
         soff += tss[i]->nbytes;
     }
-    out.N = total_N;
-    out.K = K;
+    out.fmt    = WeightFormat::NVFP4;
+    out.N      = total_N;
+    out.K      = K;
     out.scale2 = ref_s2;
-    out.codes = static_cast<uint8_t*>(alloc_gpu(total_cb));
+    out.codes  = static_cast<uint8_t*>(alloc_gpu(total_cb));
     CUDA_CHECK(cudaMemcpy(out.codes, h_codes.data(), total_cb, cudaMemcpyHostToDevice));
     out.scales = static_cast<uint8_t*>(alloc_gpu(total_sb));
     CUDA_CHECK(cudaMemcpy(out.scales, h_scales.data(), total_sb, cudaMemcpyHostToDevice));
@@ -239,7 +384,16 @@ bool MuseWeights::load_target(const std::string& model_dir, std::string& err) {
     }
 
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[MuseWeights] Loaded target (52L NVFP4 text + fused QKVGate/MLP-GU + swizzled MLP scales): %.2f GiB in %.2fs\n",
+    auto fmt_name = [](WeightFormat f) -> const char* {
+        switch (f) {
+            case WeightFormat::BF16:         return "BF16";
+            case WeightFormat::FP8_BLOCK128: return "FP8_PB128";
+            default:                         return "NVFP4";
+        }
+    };
+    fprintf(stderr, "[MuseWeights] Loaded target (52L text: emb=%s head=%s attn=%s mlp=%s): %.2f GiB in %.2fs\n",
+            fmt_name(embed_tokens.fmt), fmt_name(lm_head.fmt),
+            fmt_name(layers[0].qkvg_proj.fmt), fmt_name(layers[0].mlp_gu.fmt),
             (double)(total_bytes_ - bytes_before) / (1024.0 * 1024.0 * 1024.0), sec);
     return true;
 }
@@ -278,20 +432,50 @@ bool MuseWeights::load_dflash(const std::string& draft_dir, std::string& err) {
         if (!load_nvfp4_fused_n(repo, {p + "self_attn.q_proj", p + "self_attn.k_proj",
                                        p + "self_attn.v_proj"}, lw.qkv_proj, false, err)) return false;
         // Zero-copy view of [K(1024), V(1024)] inside fused qkv_proj for df_ingest_ctx
-        lw.kv_proj.codes  = lw.qkv_proj.codes  + (size_t)kDfQDim * (kHidden >> 1);
-        lw.kv_proj.scales = lw.qkv_proj.scales + (size_t)kDfQDim * (kHidden >> 4);
+        lw.kv_proj.fmt    = lw.qkv_proj.fmt;
         lw.kv_proj.scale2 = lw.qkv_proj.scale2;
         lw.kv_proj.N      = 2 * kDfKVDim;
         lw.kv_proj.K      = kHidden;
+        if (lw.qkv_proj.fmt == WeightFormat::BF16) {
+            lw.kv_proj.bf16       = lw.qkv_proj.bf16 + (size_t)kDfQDim * kHidden;
+            lw.kv_proj.bf16_cache = lw.kv_proj.bf16;
+        } else if (lw.qkv_proj.fmt == WeightFormat::FP8_BLOCK128) {
+            lw.kv_proj.fp8           = lw.qkv_proj.fp8 + (size_t)kDfQDim * kHidden;
+            lw.kv_proj.fp8_scale_inv = lw.qkv_proj.fp8_scale_inv + (size_t)(kDfQDim / 128) * (kHidden / 128);
+        } else {
+            lw.kv_proj.codes  = lw.qkv_proj.codes  + (size_t)kDfQDim * (kHidden >> 1);
+            lw.kv_proj.scales = lw.qkv_proj.scales + (size_t)kDfQDim * (kHidden >> 4);
+        }
         if (!load_nvfp4(repo, p + "self_attn.o_proj", lw.o_proj, false, false, err)) return false;
-        if (!load_nvfp4(repo, p + "mlp.gate_proj", lw.mlp_gate, false, false, err)) return false;
-        if (!load_nvfp4(repo, p + "mlp.up_proj", lw.mlp_up, false, false, err)) return false;
+        if (load_nvfp4_fused_n(repo, {p + "mlp.gate_proj", p + "mlp.up_proj"}, lw.mlp_gu, false, err)) {
+            const int n_half = lw.mlp_gu.N >> 1;
+            lw.mlp_gate = lw.mlp_gu;
+            lw.mlp_gate.N = n_half;
+            lw.mlp_up = lw.mlp_gu;
+            lw.mlp_up.N = n_half;
+            if (lw.mlp_gu.fmt == WeightFormat::BF16) {
+                lw.mlp_up.bf16 = lw.mlp_gu.bf16 + (size_t)n_half * lw.mlp_gu.K;
+                lw.mlp_up.bf16_cache = lw.mlp_up.bf16;
+            } else if (lw.mlp_gu.fmt == WeightFormat::FP8_BLOCK128) {
+                lw.mlp_up.fp8 = lw.mlp_gu.fp8 + (size_t)n_half * lw.mlp_gu.K;
+                lw.mlp_up.fp8_scale_inv = lw.mlp_gu.fp8_scale_inv + (size_t)(n_half / 128) * (lw.mlp_gu.K / 128);
+            } else {
+                lw.mlp_up.codes  = lw.mlp_gu.codes  + (size_t)n_half * (lw.mlp_gu.K >> 1);
+                lw.mlp_up.scales = lw.mlp_gu.scales + (size_t)n_half * (lw.mlp_gu.K >> 4);
+            }
+        } else {
+            err.clear();
+            if (!load_nvfp4(repo, p + "mlp.gate_proj", lw.mlp_gate, false, false, err)) return false;
+            if (!load_nvfp4(repo, p + "mlp.up_proj", lw.mlp_up, false, false, err)) return false;
+        }
         if (!load_nvfp4(repo, p + "mlp.down_proj", lw.mlp_down, false, false, err)) return false;
     }
 
     df.loaded = true;
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[MuseWeights] Loaded DFlash-2 (5L NVFP4): %.2f GiB in %.2fs\n",
+    fprintf(stderr, "[MuseWeights] Loaded DFlash-2 (5L %s): %.2f GiB in %.2fs\n",
+            (df.fc.fmt == WeightFormat::BF16) ? "BF16" :
+            (df.fc.fmt == WeightFormat::FP8_BLOCK128) ? "FP8_PB128" : "NVFP4",
             (double)(total_bytes_ - bytes_before) / (1024.0 * 1024.0 * 1024.0), sec);
     return true;
 }

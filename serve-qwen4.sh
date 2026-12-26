@@ -27,7 +27,18 @@ fi
 
 MODEL_DIR="${PICO_MODEL_DIR:-$ROOT_DIR/models/Qwen4-35B-A3B-NVFP4}"
 DFLASH2_DIR="${PICO_DFLASH2_DIR:-}"
-LORA_DIR="${PICO_LORA_DIR:-}"
+if [[ -n "${PICO_QWEN4_SUBSPACE:-}" ]]; then
+    SUBSPACE_PATH="$PICO_QWEN4_SUBSPACE"
+elif [[ -n "${PICO_SUBSPACE:-}" ]]; then
+    SUBSPACE_PATH="$PICO_SUBSPACE"
+elif [[ -f "$MODEL_DIR/abliteration_edit.safetensors" ]]; then
+    SUBSPACE_PATH="$MODEL_DIR/abliteration_edit.safetensors"
+elif [[ -f "$ROOT_DIR/models/qwen4-abliteration_edit.safetensors" ]]; then
+    SUBSPACE_PATH="$ROOT_DIR/models/qwen4-abliteration_edit.safetensors"
+else
+    SUBSPACE_PATH=""
+fi
+SUBSPACE_ALPHA="${PICO_QWEN4_SUBSPACE_ALPHA:-${PICO_SUBSPACE_ALPHA:-}}"
 DENSE_DTYPE="${PICO_DENSE_DTYPE:-fp8}"
 KV_DTYPE="${PICO_KV_DTYPE:-fp8}"
 MAX_SLOTS="${PICO_MAX_SLOTS:-4}"
@@ -41,11 +52,14 @@ KV_RAM_CACHE_GB="${PICO_KV_RAM_CACHE_GB:-0}"
 EXTRA_ARGS="${PICO_EXTRA_ARGS:-}"
 
 OPT_ARGS=()
-if [[ -n "$DFLASH2_DIR" ]]; then
+if [[ -n "$DFLASH2_DIR" && "$DFLASH2_DIR" != "none" && "$DFLASH2_DIR" != "off" ]]; then
     OPT_ARGS+=(--dflash2 "$DFLASH2_DIR")
 fi
-if [[ -n "$LORA_DIR" ]]; then
-    OPT_ARGS+=(--lora "$LORA_DIR")
+if [[ -n "$SUBSPACE_PATH" && "$SUBSPACE_PATH" != "none" && "$SUBSPACE_PATH" != "off" ]]; then
+    OPT_ARGS+=(--subspace "$SUBSPACE_PATH")
+fi
+if [[ -n "$SUBSPACE_ALPHA" ]]; then
+    OPT_ARGS+=(--subspace-alpha "$SUBSPACE_ALPHA")
 fi
 if [[ -n "$API_KEY" ]]; then
     OPT_ARGS+=(--api-key "$API_KEY")

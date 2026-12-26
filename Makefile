@@ -107,9 +107,9 @@ test-spec-tree: dirs $(SRC_DIR)/spec_tree.hpp tests/test_spec_tree.cpp
 # ============================================================================
 MUSE_DIR      := muse
 MUSE_HDRS     := $(wildcard $(MUSE_DIR)/*.cuh $(MUSE_DIR)/*.hpp) $(SRC_DIR)/safetensors.hpp
-MUSE_CU_SRCS  := $(MUSE_DIR)/weights.cu $(MUSE_DIR)/kernels.cu $(MUSE_DIR)/engine.cu $(MUSE_DIR)/main.cu
+MUSE_CU_SRCS  := $(MUSE_DIR)/weights.cu $(MUSE_DIR)/kernels.cu $(MUSE_DIR)/vision.cu $(MUSE_DIR)/engine.cu $(MUSE_DIR)/main.cu
 MUSE_CU_OBJS  := $(patsubst $(MUSE_DIR)/%.cu,$(BUILD_DIR)/muse/%.o,$(MUSE_CU_SRCS))
-MUSE_CPP_OBJS := $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/muse/tokenizer.o
+MUSE_CPP_OBJS := $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/muse/tokenizer.o $(BUILD_DIR)/muse/metrics_store.o
 MUSE_TARGET   := $(BUILD_DIR)/pico-muse
 
 muse-dirs:

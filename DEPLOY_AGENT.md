@@ -4,9 +4,9 @@
 > Read this entire file once, identify which deployment track the user asked for:
 > - **Track A1 — Single-Thor `Qwen4-35B-A3B-NVFP4`** (`1× Thor`, `build/pico-qwen4`, `qwen4.service`, `4×`–`6×262K` + 27L Vision + Web UI)
 > - **Track A2 — Dual-Thor `PP=2` `Qwen4-35B-A3B-NVFP4`** (`2× Thor` over `2.5GbE / 5GbE / 10GbE`, `build/pico-qwen4`, `qwen4-pp1.service` on Node 1 + `qwen4.service` on Node 2, Wave-C2 Zero-Copy `14,518 tok/s` Prefill + `8×262K` + Vision + Web UI)
-> - **Track B — Single-Thor `Muse-Glimmer-1.5-30B-NVFP4`** (`1× Thor`, `build/pico-muse`, `muse.service`, `1×1M` 100% BF16 KV + Zero-LoRA Orthogonal Abliteration)
+> - **Track B — Single-Thor `Muse-Glimmer-1.5-30B`** (`1× Thor`, `build/pico-muse`, `muse.service`, `Coder393 4×262K + 50L BF16 Vision` OR `NVFP4 1×1M` 100% BF16 KV + Zero-LoRA Orthogonal Abliteration)
 >
-> Execute **Steps 1 → 6** autonomously in order. Every command works even on a **brand-new stock CUDA 12.x DRIVE OS Thor car unit with NO `nvcc`, NO `g++`, NO `curl`, and NO Python runtime dependencies** (Release `v0.12.0` bundles user-space CUDA 13.5.1 + cuBLAS 13.11 + prebuilt `aarch64` `sm_110a` binaries for **BOTH** `build/pico-qwen4` and `build/pico-muse`!).
+> Execute **Steps 1 → 6** autonomously in order. Every command works even on a **brand-new stock CUDA 12.x DRIVE OS Thor car unit with NO `nvcc`, NO `g++`, NO `curl`, and NO Python runtime dependencies** (Release `v0.13.0` bundles user-space CUDA 13.5.1 + cuBLAS 13.11 + prebuilt `aarch64` `sm_110a` binaries for **BOTH** `build/pico-qwen4` and `build/pico-muse`!).
 
 ---
 
@@ -20,15 +20,16 @@ Every URL below is live-verified (`HTTP 200`). **CRITICAL**: Always unset proxy 
 | :--- | :---: | :---: | :---: | :--- | :--- | :--- |
 | **Target Model (NVFP4 + FP8 PLE + 27L ViT)** | **Required** | **Required on BOTH Node 1 & Node 2** *(each loads only its stage layers)* | `~23 GB` disk | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | `https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-NVFP4` | `--model` / `PICO_MODEL_DIR` |
 | **DFlash2-Agent Drafter (v3, 80 BF16 tensors)** | **Recommended** (`+115%` Agent speed) | **Required on Node 2 ONLY** *(Stage 1 skips drafter)* | `~754 MB` disk | [`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)<br>*(fallback: [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))* | `https://hf-mirror.com/dari-ai/Qwen4-35B-A3B-DFlash2-Agent` | `--dflash2` / `PICO_DFLASH2_DIR` |
-| **Uncensored Abliteration LoRA (Rank-2 Orthogonal)** | **Optional** | **Optional** *(if enabled, pass on **BOTH** Node 1 & Node 2)* | `138 MB` disk / **`416 KiB` VRAM** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA) | `https://hf-mirror.com/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA` | `--lora` / `PICO_LORA_DIR` |
+| **Uncensored 26L Rank-2 Orthogonal Subspace Tensor (Zero-LoRA!)** | **Optional** (auto-loaded in `$MODEL_DIR/`) | **Optional** *(if enabled, place in `$MODEL_DIR/` on **BOTH** Node 1 & Node 2)* | **`421 KiB` single file** / **`416 KiB` VRAM** | [`Release v0.13.0 / qwen4-abliteration_edit.safetensors`](https://github.com/tu95/pico-thor/releases/download/v0.13.0/qwen4-abliteration_edit.safetensors)<br>*(Eliminates 138 MB LoRA dir; or extract via `scripts/extract_qwen4_subspace.py`)* | Same (`421 KiB`) | `--subspace` / `PICO_QWEN4_SUBSPACE` |
 
-### Track B — `Muse-Glimmer-1.5-30B` (`build/pico-muse` — Single-Thor `1M` 100% BF16 KV)
+### Track B — `Muse-Glimmer-1.5-30B` (`build/pico-muse` — Single-Thor `Coder393 4×262K + 50L Vision` or `NVFP4 1×1M` 100% BF16 KV)
 
 | Component | Required? | Size / VRAM | Hugging Face Repo ID & Direct URL | `hf-mirror.com` URL | CLI Flag / Env Var |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| **Target Model (Meta Official QAD NVFP4)** | **Required** | `~15.8 GB` disk | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | `https://hf-mirror.com/meta-models/Muse-Glimmer-1.5-30B-NVFP4` | `--model` / `PICO_MUSE_MODEL_DIR` |
-| **5L DFlash-2 Drafter (Meta Official NVFP4)** | **Recommended** (`3.8×–10×` lossless speedup) | `~1.74 GB` disk | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) | `https://hf-mirror.com/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` | `--dflash2` / `PICO_MUSE_DFLASH2_DIR` |
-| **Uncensored 52L Pre-PostNorm Abliteration Tensor (Zero-LoRA!)** | **Optional** (Recommended; `99%→5%` refusals, `MMLU` 0-loss) | **`6.7 MB` single file** / **`2.64 MiB` VRAM** | [`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors)<br>*(Download ONLY `abliteration_edit.safetensors`, NOT the 60 GB BF16 shards!)* | `https://hf-mirror.com/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors` | `--subspace` / `PICO_MUSE_SUBSPACE` |
+| **Option B1 Target + 50L ViT + BF16 DF2 (`Coder393`)** | **Recommended (`4×262K` Multimodal)** | `~29.6 GB` disk *(includes `assistant/`)* | [`Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink`](https://huggingface.co/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink) | `https://hf-mirror.com/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink` | `--model` & `--dflash2` |
+| **Option B2 Target (`1×1M` Meta QAD NVFP4)** | **Required for `1M` Tier** | `~15.8 GB` disk | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | `https://hf-mirror.com/meta-models/Muse-Glimmer-1.5-30B-NVFP4` | `--model` / `PICO_MUSE_MODEL_DIR` |
+| **Option B2 5L DFlash-2 Drafter (`1M` NVFP4)** | **Recommended for `1M` Tier** | `~1.74 GB` disk | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) | `https://hf-mirror.com/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` | `--dflash2` / `PICO_MUSE_DFLASH2_DIR` |
+| **Uncensored 52L Dual-Branch Rank-1 Subspace Tensor (Zero-LoRA!)** | **Optional** (Recommended; `99%→5%` refusals, `MMLU` 0-loss; works on B1 & B2) | **`6.7 MB` single file** / **`2.64 MiB` VRAM** | [`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors)<br>*(Download ONLY `abliteration_edit.safetensors`, NOT the 60 GB BF16 shards!)* | `https://hf-mirror.com/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors` | `--subspace` / `PICO_MUSE_SUBSPACE` |
 
 ---
 
@@ -56,7 +57,7 @@ done
 
 ---
 
-## 2. Clone `tu95/pico-thor` & Install Release `v0.12.0` CUDA 13.5.1 Runtime + Prebuilt Binaries
+## 2. Clone `tu95/pico-thor` & Install Release `v0.13.0` CUDA 13.5.1 Runtime + Prebuilt Binaries
 
 Run on the Thor unit (or **both** Node 1 and Node 2 for Track A2):
 
@@ -69,7 +70,7 @@ cd pico-thor
 ./scripts/setup_cuda13_thor.sh
 ```
 
-- **Slow GitHub network?** Pass `PICO_GH_MIRROR="https://gh-proxy.com/" ./scripts/setup_cuda13_thor.sh`, or pre-download `pico-thor-cuda13-runtime-v0.12.0.tar.gz` + `SHA256SUMS.txt` from `https://github.com/tu95/pico-thor/releases/tag/v0.12.0` and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/files`.
+- **Slow GitHub network?** Pass `PICO_GH_MIRROR="https://gh-proxy.com/" ./scripts/setup_cuda13_thor.sh`, or pre-download `pico-thor-cuda13-runtime-v0.13.0.tar.gz` + `SHA256SUMS.txt` from `https://github.com/tu95/pico-thor/releases/tag/v0.13.0` and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/files`.
 - **Optional rebuild from source**: Only if modifying C++/CUDA source code, run `./scripts/setup_cuda13_thor.sh --with-toolkit` and compile with `make -j$(nproc)` (or `make -j1` if `user.slice` enforces `MemoryHigh=1G`).
 
 ---
@@ -98,35 +99,42 @@ huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 \
 huggingface-cli download dari-ai/Qwen4-35B-A3B-DFlash2-Agent \
   --local-dir models/Qwen4-35B-A3B-DFlash2-Agent
 
-# 3) Optional: Uncensored rank-2 orthogonal abliteration LoRA (138 MB, 416 KiB VRAM)
-huggingface-cli download OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA \
-  --local-dir models/Qwen4-35B-A3B-Uncensored-LoRA
-```
-
-### If Deploying Track B (Single-Thor `Muse-Glimmer-1.5-30B` + `1M` BF16 KV):
-
-```bash
-mkdir -p models/muse-glimmer-1.5
-
-# 1) Official Meta QAD NVFP4 target model (~15.8 GB)
-huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
-  --local-dir models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-NVFP4
-
-# 2) Official Meta 5L DFlash-2 speculative drafter (~1.74 GB)
-huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
-  --local-dir models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-NVFP4-assistant
-
-# 3) Optional (Recommended for Uncensored): Single-file 52L pre-postnorm abliteration tensor (ONLY 6.7 MB, 0 LoRA!)
+# 3) Optional: LoRA-free 26L Rank-2 orthogonal subspace tensor (ONLY 421 KiB single file, 416 KiB VRAM, auto-loaded from MODEL_DIR!)
 python3 - <<'PY'
 import os, urllib.request
-ep = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
-url = f"{ep}/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors"
-dst = "models/muse-glimmer-1.5/abliteration_edit.safetensors"
+url = "https://github.com/tu95/pico-thor/releases/download/v0.13.0/qwen4-abliteration_edit.safetensors"
+dst = "models/Qwen4-35B-A3B-NVFP4/abliteration_edit.safetensors"
 op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 with op.open(url, timeout=120) as r, open(dst, "wb") as f:
     f.write(r.read())
 print("Downloaded:", dst, os.path.getsize(dst), "bytes")
 PY
+```
+
+### If Deploying Track B (Single-Thor `Muse-Glimmer-1.5-30B`: `Coder393 4×262K + 50L Vision` OR `NVFP4 1×1M` BF16 KV):
+
+```bash
+# Option B1 (Recommended 4×262K Multimodal Coding Flagship): Coder393 + 50L Vision + Bundled BF16 DFlash-2
+mkdir -p models/muse-coder393
+huggingface-cli download Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink \
+  --local-dir models/muse-coder393
+
+# Optional (Recommended for Uncensored): Single-file 52L dual-branch Rank-1 abliteration tensor (ONLY 6.7 MB, 0 LoRA!)
+python3 - <<'PY'
+import os, urllib.request
+ep = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+url = f"{ep}/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main/abliteration_edit.safetensors"
+dst = "models/muse-coder393/abliteration_edit.safetensors"
+op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with op.open(url, timeout=120) as r, open(dst, "wb") as f:
+    f.write(r.read())
+print("Downloaded:", dst, os.path.getsize(dst), "bytes")
+PY
+
+# Option B2 (Alternative 1×1M Ultra-Long Text Tier): meta-models/Muse-Glimmer-1.5-30B-NVFP4 + assistant
+# mkdir -p models/muse-glimmer-1.5
+# huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-NVFP4
+# huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-NVFP4-assistant
 ```
 
 ---
@@ -147,10 +155,9 @@ PY
 ```bash
 ./build/pico-qwen4 --test-kernels
 
-# Omit PICO_LORA_DIR if stock alignment is preferred
+# abliteration_edit.safetensors inside MODEL_DIR is auto-detected; pass PICO_QWEN4_SUBSPACE=off if stock alignment is preferred
 PICO_MODEL_DIR="$PWD/models/Qwen4-35B-A3B-NVFP4" \
 PICO_DFLASH2_DIR="$PWD/models/Qwen4-35B-A3B-DFlash2-Agent" \
-PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA" \
 PICO_MAX_SLOTS=4 \
 PICO_MAX_CONTEXT=262144 \
 PICO_HUGEPAGES=21760 \
@@ -179,7 +186,7 @@ PICO_PORT=8000 \
    PICO_PP_PORT=39655 \
    ./install_service.sh --qwen4-pp1
    ```
-   *(If enabling Uncensored LoRA, pass `PICO_LORA_DIR="$PWD/models/Qwen4-35B-A3B-Uncensored-LoRA"` on **BOTH** Node 1 and Node 2. Optionally pass `PICO_PP_ALLOW_PEER="<NODE2_IP>"` on Node 1 to whitelist only Node 2.)*
+   *(If enabling LoRA-free Rank-2 Subspace Abliteration, place `abliteration_edit.safetensors` inside `models/Qwen4-35B-A3B-NVFP4/` on **BOTH** Node 1 and Node 2. Optionally pass `PICO_PP_ALLOW_PEER="<NODE2_IP>"` on Node 1 to whitelist only Node 2.)*
 
 3. **On Node 2 (`<NODE2_IP>`): Install & Start `Stage 2 Head` (`qwen4.service` serving HTTP/SSE & Web UI on `:8000`)**:
    ```bash
@@ -191,24 +198,30 @@ PICO_PORT=8000 \
    PICO_PORT=8000 \
    ./install_service.sh --qwen4-pp2 --peer <NODE1_IP>:39655
    ```
-   *(Wait for `install_service.sh` to print `{"status":"ok","version":"0.12.0-cpp","model":"qwen4-35b-a3b","pp_stage":2,"api_key":false}`!)*
+   *(Wait for `install_service.sh` to print `{"status":"ok","version":"0.13.0-cpp","model":"qwen4-35b-a3b","pp_stage":2,"orthogonal_subspace":true,...}`!)*
 
 ---
 
-### Track B Launch — Single-Thor `Muse-Glimmer-1.5-30B` (`muse.service`, `1×1M` 100% BF16 KV)
+### Track B Launch — Single-Thor `Muse-Glimmer-1.5-30B` (`muse.service`, `Coder393 4×262K + 50L Vision` or `1×1M` 100% BF16 KV)
 
-| Tier | `PICO_MAX_CONTEXT` | `PICO_HUGEPAGES` (`2 MiB`/page) | GPU Carveout | 100% BF16 KV Pool | BF16 Prefill Cache | Total GPU Used | GPU Free |
+| Tier | `PICO_MAX_SLOTS × PICO_MAX_CONTEXT` | `PICO_HUGEPAGES` (`2 MiB`/page) | GPU Carveout | 100% BF16 KV Pool | Extra Resident Stack | Total GPU Used | GPU Free |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Full `1M` Context (Default)** | **`1048576`** | **`24870`** | **`48.57 GiB`** | `13.19 GiB` | `8.79 GiB` | **`41.10 GiB`** | **`~7.48 GiB`** |
-| Compact `262K` Context | `262144` | `18432` | `36.00 GiB` | `3.39 GiB` | `8.79 GiB` | `31.30 GiB` | `~4.70 GiB` |
+| **`Coder393` Multimodal Concurrent (Rec.)** | **`4 × 262144`** | **`24870`** | **`48.57 GiB`** | `14.53 GiB` | `50L` ViT (`3.58G`) + `5L` DF2 (`5.16G`) | **`46.10 GiB`** | **`~2.51 GiB`** |
+| **Full `1M` Context (`Muse-NVFP4`)** | **`1 × 1048576`** | **`24870`** | **`48.57 GiB`** | `13.19 GiB` | `8.79 GiB` BF16 Prefill Cache | **`41.10 GiB`** | **`~7.48 GiB`** |
+| Compact `262K` (`Muse-NVFP4`) | `1 × 262144` | `18432` | `36.00 GiB` | `3.39 GiB` | `8.79 GiB` BF16 Prefill Cache | `31.30 GiB` | `~4.70 GiB` |
 
 ```bash
-PICO_MUSE_ROOT="$PWD/models/muse-glimmer-1.5" \
+# For Option B1 (Coder393 4×262K + 50L Vision):
+PICO_MUSE_MODEL_DIR="$PWD/models/muse-coder393" \
+PICO_MUSE_DFLASH2_DIR="$PWD/models/muse-coder393/assistant" \
 PICO_EFFORT=low \
-PICO_MAX_CONTEXT=1048576 \
+PICO_MAX_SLOTS=4 \
+PICO_MAX_CONTEXT=262144 \
 PICO_HUGEPAGES=24870 \
 PICO_PORT=8000 \
 ./install_service.sh --muse
+
+# (For Option B2 1×1M Muse-NVFP4: PICO_MUSE_ROOT="$PWD/models/muse-glimmer-1.5" PICO_MAX_SLOTS=1 PICO_MAX_CONTEXT=1048576 PICO_HUGEPAGES=24870 ./install_service.sh --muse)
 ```
 
 ---

@@ -124,10 +124,11 @@ void* ModelWeights::alloc_gpu(size_t bytes) {
 
 bool ModelWeights::load(const std::string& target_dir,
                         const std::string& dflash2_dir,
-                        const std::string& lora_dir,
+                        const std::string& subspace_path,
                         DenseDType dense_dtype,
                         std::string& err,
-                        bool enable_vision) {
+                        bool enable_vision,
+                        float subspace_alpha) {
     auto t0 = std::chrono::steady_clock::now();
     dense_dtype_ = dense_dtype;
 
@@ -680,59 +681,46 @@ bool ModelWeights::load(const std::string& target_dir,
             dflash2.loaded = true;
         }
 
-        // Load optional orthogonal abliteration LoRA (exact FP32 rank-2 output-space projection: 416 KiB VRAM!)
-        if (!lora_dir.empty()) {
-            SafetensorsRepo lora_repo;
-            if (!lora_repo.open(lora_dir, err)) { cleanup(); return false; }
+        // Load optional LoRA-free orthogonal abliteration subspace (exact FP32 rank-2 projection: 416 KiB VRAM!)
+        ablate_layers_loaded = 0;
+        ablate_rank = 0;
+        ablate_alpha_scale = subspace_alpha;
+        if (!subspace_path.empty() && subspace_path != "none" && subspace_path != "off" && subspace_alpha != 0.0f) {
+            SafetensorsRepo sub_repo;
+            if (!sub_repo.open(subspace_path, err)) { cleanup(); return false; }
 
-            ablate_layers_loaded = 0;
             for (int l = 0; l < kLayers; ++l) {
-                std::string pfx = "base_model.model.model.language_model.layers." + std::to_string(l) + ".";
-                const TensorEntry* t_sh = lora_repo.find(pfx + "mlp.shared_expert.down_proj.lora_B.weight");
-                if (!t_sh) {
-                    pfx = "model.language_model.layers." + std::to_string(l) + ".";
-                    t_sh = lora_repo.find(pfx + "mlp.shared_expert.down_proj.lora_B.weight");
-                }
-                if (!t_sh) continue;
+                const std::string v_name = "V.layers." + std::to_string(l) + ".V";
+                const std::string s_name = "V.layers." + std::to_string(l) + ".s";
+                const TensorEntry* t_v = sub_repo.find(v_name);
+                if (!t_v) continue;
 
-                if (t_sh->shape.size() != 2 || t_sh->shape[0] != kHidden ||
-                    (t_sh->shape[1] != 1 && t_sh->shape[1] != 2)) {
-                    err = "unexpected abliteration LoRA shape for " + t_sh->name;
+                if (t_v->shape.size() != 2 || t_v->shape[0] != kHidden ||
+                    (t_v->shape[1] != 1 && t_v->shape[1] != 2)) {
+                    err = "unexpected orthogonal subspace shape for " + t_v->name;
                     cleanup(); return false;
                 }
-                const int rank = (int)t_sh->shape[1];
-                std::vector<float> h_sh;
-                if (!lora_repo.read_tensor_f32(*t_sh, h_sh, err)) { cleanup(); return false; }
+                const int rank = (int)t_v->shape[1];
+                std::vector<float> h_v;
+                if (!sub_repo.read_tensor_f32(*t_v, h_v, err)) { cleanup(); return false; }
 
-                // Verify attention residual writer shares the exact same output subspace B!
-                const std::string att_name = pfx + (layers[l].is_qsa ? "self_attn.o_proj.lora_B.weight"
-                                                                     : "linear_attn.out_proj.lora_B.weight");
-                const TensorEntry* t_att = lora_repo.find(att_name);
-                if (!t_att) {
-                    err = "missing matching attention abliteration LoRA tensor: " + att_name;
-                    cleanup(); return false;
-                }
-                std::vector<float> h_att;
-                if (!lora_repo.read_tensor_f32(*t_att, h_att, err)) { cleanup(); return false; }
-                if (h_att.size() != h_sh.size()) {
-                    err = "attention vs shared_expert LoRA shape mismatch at layer " + std::to_string(l);
-                    cleanup(); return false;
-                }
-                float max_bdiff = 0.0f;
-                for (size_t i = 0; i < h_sh.size(); ++i) {
-                    max_bdiff = std::max(max_bdiff, std::fabs(h_sh[i] - h_att[i]));
-                }
-                if (max_bdiff > 1e-3f) {
-                    err = "LoRA layer " + std::to_string(l) + " attn/mlp lora_B mismatch (max_diff=" +
-                          std::to_string(max_bdiff) + "); only uniform subspace abliteration LoRAs are supported";
-                    cleanup(); return false;
+                float s0 = 1.5f, s1 = (rank == 2) ? 1.5f : 0.0f;
+                if (const TensorEntry* t_s = sub_repo.find(s_name)) {
+                    std::vector<float> h_s;
+                    if (!sub_repo.read_tensor_f32(*t_s, h_s, err)) { cleanup(); return false; }
+                    if (h_s.empty() || (int)h_s.size() > 2) {
+                        err = "unexpected strength shape for " + s_name;
+                        cleanup(); return false;
+                    }
+                    s0 = h_s[0];
+                    s1 = (h_s.size() >= 2) ? h_s[1] : ((rank == 2) ? h_s[0] : 0.0f);
                 }
 
                 std::vector<float> u0(kHidden, 0.0f), u1(kHidden, 0.0f);
                 double ss0 = 0.0, ss1 = 0.0, dot01 = 0.0;
                 for (int d = 0; d < kHidden; ++d) {
-                    double v0 = (double)h_sh[(size_t)d * rank + 0];
-                    double v1 = (rank == 2) ? (double)h_sh[(size_t)d * rank + 1] : 0.0;
+                    double v0 = (double)h_v[(size_t)d * rank + 0];
+                    double v1 = (rank == 2) ? (double)h_v[(size_t)d * rank + 1] : 0.0;
                     ss0 += v0 * v0;
                     ss1 += v1 * v1;
                     dot01 += v0 * v1;
@@ -742,14 +730,14 @@ bool ModelWeights::load(const std::string& target_dir,
                 if (n0 > 1e-6 && n1 > 1e-6) {
                     double cos01 = std::fabs(dot01 / (n0 * n1));
                     if (cos01 > 1e-2) {
-                        err = "LoRA layer " + std::to_string(l) + " rank-2 columns are not orthogonal (|cos|=" +
+                        err = "Subspace layer " + std::to_string(l) + " rank-2 columns are not orthogonal (|cos|=" +
                               std::to_string(cos01) + ")";
                         cleanup(); return false;
                     }
                 }
                 for (int d = 0; d < kHidden; ++d) {
-                    u0[d] = (n0 > 1e-6) ? (float)(-h_sh[(size_t)d * rank + 0] / n0) : 0.0f;
-                    u1[d] = (rank == 2 && n1 > 1e-6) ? (float)(-h_sh[(size_t)d * rank + 1] / n1) : 0.0f;
+                    u0[d] = (n0 > 1e-6) ? (float)(h_v[(size_t)d * rank + 0] / n0) : 0.0f;
+                    u1[d] = (rank == 2 && n1 > 1e-6) ? (float)(h_v[(size_t)d * rank + 1] / n1) : 0.0f;
                 }
 
                 auto* d_u0 = static_cast<float*>(alloc_gpu((size_t)kHidden * sizeof(float)));
@@ -759,17 +747,19 @@ bool ModelWeights::load(const std::string& target_dir,
 
                 layers[l].ablate.u0     = d_u0;
                 layers[l].ablate.u1     = d_u1;
-                layers[l].ablate.alpha0 = (float)n0;
-                layers[l].ablate.alpha1 = (float)n1;
+                layers[l].ablate.alpha0 = (n0 > 1e-6) ? (s0 * subspace_alpha) : 0.0f;
+                layers[l].ablate.alpha1 = (rank == 2 && n1 > 1e-6) ? (s1 * subspace_alpha) : 0.0f;
                 layers[l].has_ablate    = true;
+                ablate_rank             = std::max(ablate_rank, rank);
                 ++ablate_layers_loaded;
             }
             if (ablate_layers_loaded == 0) {
-                err = "no abliteration LoRA layers found in " + lora_dir;
+                err = "no orthogonal subspace tensors (V.layers.<l>.V) found in " + subspace_path;
                 cleanup(); return false;
             }
-            fprintf(stderr, "[pico-qwen4] Loaded abliteration LoRA (exact FP32 rank-2 subspace projection) for %d layers (%.1f KiB VRAM)\n",
-                    ablate_layers_loaded, (double)ablate_layers_loaded * 2.0 * kHidden * sizeof(float) / 1024.0);
+            fprintf(stderr, "[pico-qwen4] Loaded LoRA-free orthogonal subspace projector (rank=%d, alpha=%.2f) for %d layers (%.1f KiB VRAM)\n",
+                    ablate_rank, subspace_alpha, ablate_layers_loaded,
+                    (double)ablate_layers_loaded * 2.0 * kHidden * sizeof(float) / 1024.0);
         }
     } catch (const std::exception& ex) {
         err = ex.what();
@@ -779,7 +769,7 @@ bool ModelWeights::load(const std::string& target_dir,
 
     cleanup();
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[pico-qwen4] Weights loaded directly from safetensors in %.2fs: %.2f GiB GPU VRAM (dense=%s, dflash2=%s, vision=%s, ablate=%dL)\n",
+    fprintf(stderr, "[pico-qwen4] Weights loaded directly from safetensors in %.2fs: %.2f GiB GPU VRAM (dense=%s, dflash2=%s, vision=%s, subspace=%dL)\n",
             sec, (double)vram_bytes_ / (double)(1ull << 30),
             dense_dtype_ == DenseDType::FP8 ? "fp8" : "bf16",
             dflash2.loaded ? "on" : "off",

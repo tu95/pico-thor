@@ -166,15 +166,17 @@ void target_gqa_attention(const __nv_bfloat16* q,       // [T, 32, 128]
                           const __nv_bfloat16* k_cache, // [cap, 2, 128]
                           const __nv_bfloat16* v_cache, // [cap, 2, 128]
                           __nv_bfloat16* out,           // [T, 32, 128]
-                          float* split_o,               // [T * 32 * 7 * 128]
-                          float* split_ml,              // [T * 32 * 7 * 2]
+                          float* split_o,               // [T * 32 * 8 * 128]
+                          float* split_ml,              // [T * 32 * 8 * 2]
                           int T, int pos_start, int cap,
                           bool is_full,
                           cudaStream_t st,
                           const int* d_pos = nullptr,
                           const int32_t* d_tree_depths = nullptr,
                           const uint64_t* d_tree_masks = nullptr,
-                          const __nv_bfloat16* qkvg_gate_in = nullptr);
+                          const __nv_bfloat16* qkvg_gate_in = nullptr,
+                          void* l2_win_scratch = nullptr,
+                          size_t l2_win_scratch_bytes = 0);
 void target_gqa_attention_ref(const __nv_bfloat16* q,
                               const __nv_bfloat16* k_cache,
                               const __nv_bfloat16* v_cache,
@@ -189,12 +191,16 @@ void sigmoid_gate_mul_fused_inplace(__nv_bfloat16* out,           // [T, 4096]
                                     int T,
                                     cudaStream_t st);
 
-// Exact FP32 argmax & top-K (K=16) over logits[M, kVocab]
+// Exact FP32 argmax & top-K (K=16 or variable K <= 256) over logits[M, kVocab]
 void argmax_rows_f32(const float* logits, int32_t* out_ids, int M, int V, cudaStream_t st);
 void topk16_rows_f32(const float* logits,
                      int32_t* out_ids, float* out_vals,
                      float* tmp_vals, int32_t* tmp_ids,
                      int M, int V, cudaStream_t st);
+void topk_var_rows_f32(const float* logits,
+                       int32_t* out_ids, float* out_vals,
+                       float* tmp_vals, int32_t* tmp_ids,
+                       int M, int V, int K, cudaStream_t st);
 
 // ============================================================================
 // DFlash-2 Assistant Kernels (5L, H=6656, 32Q/8KV, blk=16, is_causal=false, SWA=2048)
@@ -268,7 +274,8 @@ void df_selector_walk(const __nv_bfloat16* pred_cb,   // [V, 256]
                       cudaStream_t st,
                       const int32_t* d_anchor = nullptr,
                       const int32_t* d_greedy = nullptr,
-                      const float*   d_temp   = nullptr);
+                      const float*   d_temp   = nullptr,
+                      float score_scale       = 1.0f);
 
 // Parallel 15-CTA pairwise transition probabilities for Pairwise-DDTree:
 //   p0_out[16]              = P(cand[0, c] | anchor)
@@ -285,7 +292,8 @@ void df_selector_pairwise_probs(const __nv_bfloat16* pred_cb, // [V, 256]
                                 cudaStream_t st,
                                 const int32_t* d_anchor = nullptr,
                                 const int32_t* d_greedy = nullptr,
-                                const float*   d_temp   = nullptr);
+                                const float*   d_temp   = nullptr,
+                                float score_scale       = 1.0f);
 
 // Race-free SMEM-staged KV + in-place aux_concat compaction after accepted tree branch
 void compact_tree_kv_and_aux(__nv_bfloat16* swa_k,

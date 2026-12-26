@@ -8,16 +8,29 @@
 
 namespace muse {
 
-// ModelOpt NVFP4 matrix: W_f32[n, k] = e2m1(codes[n, k/2]) * fp8_e4m3(scales[n, k/16]) * scale2
+enum class WeightFormat : uint8_t {
+    NVFP4        = 0, // ModelOpt NVFP4: codes[N, K/2] U8 + scales[N, K/16] E4M3 + scale2 F32
+    BF16         = 1, // Native BF16: bf16[N, K] (zero-loss; bf16_cache aliases bf16)
+    FP8_BLOCK128 = 2, // Native 128x128 block-wise FP8 E4M3: fp8[N, K] + fp8_scale_inv[N/128, K/128] F32
+};
+
+// ModelOpt NVFP4 / Native BF16 / Native 128x128 Block-FP8 matrix:
+//   NVFP4:        W_f32[n, k] = e2m1(codes[n, k/2]) * fp8_e4m3(scales[n, k/16]) * scale2
+//   BF16:         W_f32[n, k] = bf16[n, k]
+//   FP8_BLOCK128: W_f32[n, k] = fp8_e4m3(fp8[n, k]) * fp8_scale_inv[n/128, k/128]
 struct Nvfp4Mat {
-    uint8_t*       codes       = nullptr; // [N, K/2] U8 (256B aligned)
-    uint8_t*       scales      = nullptr; // [N, K/16] F8_E4M3 (linear layout)
-    uint8_t*       scales_swiz = nullptr; // optional pre-swizzled 128x4 layout for cuBLASLt W4A4
-    __nv_bfloat16* bf16_cache  = nullptr; // optional zero-loss memoized BF16 prefill weights (e2m1*e4m3)
-    float          scale2      = 1.0f;    // per-tensor FP32 scale (amax / 2688.0)
-    float          input_scale = 0.0f;    // optional static W4A4 activation scale (MLP only)
-    int            N           = 0;
-    int            K           = 0;
+    WeightFormat   fmt           = WeightFormat::NVFP4;
+    uint8_t*       codes         = nullptr; // NVFP4: [N, K/2] U8 (256B aligned)
+    uint8_t*       scales        = nullptr; // NVFP4: [N, K/16] F8_E4M3 (linear layout)
+    uint8_t*       scales_swiz   = nullptr; // NVFP4: optional pre-swizzled 128x4 layout for cuBLASLt W4A4
+    __nv_bfloat16* bf16          = nullptr; // BF16: [N, K]
+    uint8_t*       fp8           = nullptr; // FP8_BLOCK128: [N, K] F8_E4M3
+    float*         fp8_scale_inv = nullptr; // FP8_BLOCK128: [(N+127)/128, (K+127)/128] F32
+    __nv_bfloat16* bf16_cache    = nullptr; // optional zero-loss memoized BF16 prefill weights (or alias of bf16)
+    float          scale2        = 1.0f;    // per-tensor FP32 scale (NVFP4; 1.0f for BF16/FP8)
+    float          input_scale   = 0.0f;    // optional static W4A4 activation scale (MLP only)
+    int            N             = 0;
+    int            K             = 0;
 };
 
 struct TargetLayerWeights {
@@ -50,8 +63,9 @@ struct DfLayerWeights {
     Nvfp4Mat kv_proj;   // [2048, 6656] zero-copy view of [K(1024), V(1024)] inside qkv_proj
     Nvfp4Mat o_proj;    // [6656, 4096]
 
-    Nvfp4Mat mlp_gate;  // [19968, 6656]
-    Nvfp4Mat mlp_up;    // [19968, 6656]
+    Nvfp4Mat mlp_gu;    // [39936, 6656] fused [mlp.gate_proj, mlp.up_proj]
+    Nvfp4Mat mlp_gate;  // [19968, 6656] zero-copy view of [0..19968) inside mlp_gu
+    Nvfp4Mat mlp_up;    // [19968, 6656] zero-copy view of [19968..39936) inside mlp_gu
     Nvfp4Mat mlp_down;  // [6656, 19968]
 };
 

@@ -175,7 +175,7 @@ private:
 struct EngineInfo {
     std::string model_dir;
     std::string alias = "qwen4-35b-a3b";
-    std::string version = "0.12.0-cpp";
+    std::string version = "0.13.0-cpp";
     std::string commit;
     int32_t pp_stage = 0;
     int32_t pp_split = 0;
@@ -183,7 +183,10 @@ struct EngineInfo {
     int32_t max_context = 262144;
     bool enable_dflash = true;
     bool enable_vision = true;
-    bool has_lora = false;
+    bool has_subspace = false;
+    int32_t subspace_rank = 0;
+    int32_t subspace_layers = 0;
+    float subspace_alpha = 0.0f;
     std::string kv_dtype = "fp8";
     std::string dense_dtype = "bf16";
     int32_t num_layers = 40;

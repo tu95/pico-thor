@@ -25,13 +25,14 @@ void hc4_mix(cublasHandle_t cublas,
              cudaStream_t stream,
              bool skip_norm = false);
 
-// HC4 post-stage residual injection:
-//   hyper[t, s, d] += block_out[t, d] * inject_w[t, s]
+// HC4 post-stage residual injection (+ optional register-fused rank-2 orthogonal subspace projection):
+//   hyper[t, s, d] += ablate(block_out[t])[d] * inject_w[t, s]
 void hc4_inject_add(__nv_bfloat16* hyper,            // [T, 8192]
                     const __nv_bfloat16* block_out,  // [T, 2048]
                     const float* inject_w,           // [T, 4]
                     int T,
-                    cudaStream_t stream);
+                    cudaStream_t stream,
+                    const AblateSubspace* ablate = nullptr);
 
 // Fused HC4 residual injection + NEXT hc_norm(1+w) -> writes updated hyper AND next_scratch_xn!
 // Saves reading hyper [T, 8192] a second time and cuts 78+ kernel launches per forward pass!

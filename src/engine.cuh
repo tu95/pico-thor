@@ -28,7 +28,8 @@ namespace pico {
 struct EngineConfig {
     std::string target_dir;
     std::string dflash2_dir;            // empty to disable DFlash2
-    std::string lora_dir;               // optional abliteration LoRA dir/file
+    std::string subspace_path;          // optional LoRA-free orthogonal subspace safetensors file
+    float       subspace_alpha = 1.0f;  // optional multiplier on per-layer subspace projection strength
     DenseDType dense_dtype = DenseDType::BF16;
     KvDType    kv_dtype    = KvDType::FP8;
     int        max_slots   = 4;

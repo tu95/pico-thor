@@ -1042,7 +1042,10 @@ ojson MetricsStore::build_basalt_state(const EngineTelemetry& tel) const {
         {"dense_dtype", info_.dense_dtype},
         {"dflash2", info_.enable_dflash},
         {"vision", info_.enable_vision},
-        {"lora", info_.has_lora},
+        {"orthogonal_subspace", info_.has_subspace},
+        {"subspace_rank", info_.subspace_rank},
+        {"subspace_layers", info_.subspace_layers},
+        {"subspace_alpha", info_.subspace_alpha},
     };
 
     ojson queue_arr = ojson::array();

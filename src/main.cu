@@ -32,7 +32,8 @@ void print_usage(const char* prog) {
         "Usage: %s --model DIR [options]\n"
         "  --model DIR            Raw HF Qwen4-35B-A3B-NVFP4 safetensors directory\n"
         "  --dflash2 DIR          Raw HF Qwen4-35B-A3B-Dflash2 directory (optional)\n"
-        "  --lora DIR             Optional abliteration LoRA adapter dir or safetensors file\n"
+        "  --subspace FILE        Optional LoRA-free rank-2 orthogonal subspace safetensors (abliteration_edit.safetensors)\n"
+        "  --subspace-alpha F     Optional multiplier on subspace projection strength (default: 1.0)\n"
         "  --no-dflash            Disable DFlash2 speculative decoding\n"
         "  --no-vision            Skip loading model.visual.* ViT weights (pure text mode)\n"
         "  --dense-dtype bf16|fp8 Dense projection dtype in VRAM (default: bf16)\n"
@@ -614,7 +615,8 @@ int main(int argc, char** argv) {
         };
         if (a == "--model")            cfg.target_dir = need("--model");
         else if (a == "--dflash2")     cfg.dflash2_dir = need("--dflash2");
-        else if (a == "--lora")        cfg.lora_dir = need("--lora");
+        else if (a == "--subspace" || a == "--ablate-subspace") cfg.subspace_path = need("--subspace");
+        else if (a == "--subspace-alpha" || a == "--ablate-alpha") cfg.subspace_alpha = std::stof(need("--subspace-alpha"));
         else if (a == "--no-dflash")   cfg.enable_dflash = false;
         else if (a == "--no-vision")   cfg.enable_vision = false;
         else if (a == "--dense-dtype") {

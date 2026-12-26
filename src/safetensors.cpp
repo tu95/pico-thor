@@ -312,7 +312,7 @@ bool SafetensorsRepo::open(const std::string& path, std::string& err) {
     }
 
     const std::string single = path + "/model.safetensors";
-    const std::string adapter = path + "/adapter_model.safetensors";
+    const std::string subspace = path + "/abliteration_edit.safetensors";
     const std::string idx_path = path + "/model.safetensors.index.json";
 
     if (file_exists(idx_path)) {
@@ -373,12 +373,12 @@ bool SafetensorsRepo::open(const std::string& path, std::string& err) {
         return parse_shard_header(0, single, err);
     }
 
-    if (file_exists(adapter)) {
-        files_.push_back(adapter);
-        return parse_shard_header(0, adapter, err);
+    if (file_exists(subspace)) {
+        files_.push_back(subspace);
+        return parse_shard_header(0, subspace, err);
     }
 
-    err = "no model.safetensors, adapter_model.safetensors, or model.safetensors.index.json in " + path;
+    err = "no model.safetensors, abliteration_edit.safetensors, or model.safetensors.index.json in " + path;
     return false;
 }
 

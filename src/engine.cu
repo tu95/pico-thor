@@ -547,7 +547,7 @@ bool Engine::init(const EngineConfig& cfg, std::string& err) {
 
     reset_prefill_expand_caches();
     std::string df_dir = cfg_.enable_dflash ? cfg_.dflash2_dir : "";
-    if (!weights_.load(cfg_.target_dir, df_dir, cfg_.lora_dir, cfg_.dense_dtype, err, cfg_.enable_vision)) return false;
+    if (!weights_.load(cfg_.target_dir, df_dir, cfg_.subspace_path, cfg_.dense_dtype, err, cfg_.enable_vision, cfg_.subspace_alpha)) return false;
 
     // Allocate persistent state for each slot
     slots_.resize(cfg_.max_slots);
@@ -1165,15 +1165,10 @@ void Engine::forward_target_gpu_body(SlotState& slot,
                                (moe_pf_src.dn_out != nullptr) ? &moe_pf_src : nullptr);
             attn_mixed_ready = true;
         } else {
-            if (lw.has_ablate) {
-                hc4_ablate_subspace(ws_block_out_.as<__nv_bfloat16>(),
-                                    lw.ablate.u0, lw.ablate.u1,
-                                    lw.ablate.alpha0, lw.ablate.alpha1,
-                                    T, stream_main_);
-            }
             hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(),
                            ws_block_out_.as<__nv_bfloat16>(),
-                           ws_inject_w_.as<float>(), T, stream_main_);
+                           ws_inject_w_.as<float>(), T, stream_main_,
+                           lw.has_ablate ? &lw.ablate : nullptr);
             attn_mixed_ready = false;
         }
 
@@ -1456,15 +1451,10 @@ void Engine::forward_target_batch(int B,
                                fuse_m1_hc4 ? moe_ws_.sh_gate_s : nullptr);
             attn_mixed_ready = true;
         } else {
-            if (lw.has_ablate) {
-                hc4_ablate_subspace(ws_block_out_.as<__nv_bfloat16>(),
-                                    lw.ablate.u0, lw.ablate.u1,
-                                    lw.ablate.alpha0, lw.ablate.alpha1,
-                                    T_tot, stream_main_);
-            }
             hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(),
                            ws_block_out_.as<__nv_bfloat16>(),
-                           ws_inject_w_.as<float>(), T_tot, stream_main_);
+                           ws_inject_w_.as<float>(), T_tot, stream_main_,
+                           lw.has_ablate ? &lw.ablate : nullptr);
             attn_mixed_ready = false;
         }
 
@@ -1617,15 +1607,10 @@ void Engine::forward_target_batch_l0_body(int B, int blk, bool update_state, boo
                 ws_block_out_.as<__nv_bfloat16>(),
                 fp8_scr, ws_shared_big_.ptr, T_tot, stream_main_);
 
-    if (lw.has_ablate) {
-        hc4_ablate_subspace(ws_block_out_.as<__nv_bfloat16>(),
-                            lw.ablate.u0, lw.ablate.u1,
-                            lw.ablate.alpha0, lw.ablate.alpha1,
-                            T_tot, stream_main_);
-    }
     hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(),
                    ws_block_out_.as<__nv_bfloat16>(),
-                   ws_inject_w_.as<float>(), T_tot, stream_main_);
+                   ws_inject_w_.as<float>(), T_tot, stream_main_,
+                   lw.has_ablate ? &lw.ablate : nullptr);
 }
 
 void Engine::forward_target_batch_l1_39_body(int B, int blk, bool update_state,
@@ -1731,15 +1716,10 @@ void Engine::forward_target_batch_l1_39_body(int B, int blk, bool update_state,
                                fuse_m1_hc4 ? moe_ws_.sh_gate_s : nullptr);
             attn_mixed_ready = true;
         } else {
-            if (lw.has_ablate) {
-                hc4_ablate_subspace(ws_block_out_.as<__nv_bfloat16>(),
-                                    lw.ablate.u0, lw.ablate.u1,
-                                    lw.ablate.alpha0, lw.ablate.alpha1,
-                                    T_tot, stream_main_);
-            }
             hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(),
                            ws_block_out_.as<__nv_bfloat16>(),
-                           ws_inject_w_.as<float>(), T_tot, stream_main_);
+                           ws_inject_w_.as<float>(), T_tot, stream_main_,
+                           lw.has_ablate ? &lw.ablate : nullptr);
             attn_mixed_ready = false;
         }
 
@@ -2312,15 +2292,10 @@ void Engine::forward_target(SlotState& slot,
                                &attn_mixed_preamax);
             attn_mixed_ready = true;
         } else {
-            if (lw.has_ablate) {
-                hc4_ablate_subspace(ws_block_out_.as<__nv_bfloat16>(),
-                                    lw.ablate.u0, lw.ablate.u1,
-                                    lw.ablate.alpha0, lw.ablate.alpha1,
-                                    T, stream_main_);
-            }
             hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(),
                            ws_block_out_.as<__nv_bfloat16>(),
-                           ws_inject_w_.as<float>(), T, stream_main_);
+                           ws_inject_w_.as<float>(), T, stream_main_,
+                           lw.has_ablate ? &lw.ablate : nullptr);
             attn_mixed_ready = false;
             attn_mixed_preamax = false;
         }
@@ -2659,15 +2634,10 @@ void Engine::forward_target_varlen(int B_dec, int blk_dec,
                                &attn_mixed_preamax);
             attn_mixed_ready = true;
         } else {
-            if (lw.has_ablate) {
-                hc4_ablate_subspace(ws_block_out_.as<__nv_bfloat16>(),
-                                    lw.ablate.u0, lw.ablate.u1,
-                                    lw.ablate.alpha0, lw.ablate.alpha1,
-                                    T_tot, stream_main_);
-            }
             hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(),
                            ws_block_out_.as<__nv_bfloat16>(),
-                           ws_inject_w_.as<float>(), T_tot, stream_main_);
+                           ws_inject_w_.as<float>(), T_tot, stream_main_,
+                           lw.has_ablate ? &lw.ablate : nullptr);
             attn_mixed_ready = false;
             attn_mixed_preamax = false;
         }
@@ -7200,7 +7170,31 @@ bool Engine::run_kernel_selftests() {
                 cublasDestroy(cb);
                 return false;
             }
-            fprintf(stderr, "  [PASS] hc4_ablate_subspace (T=16, rank=2, alpha=1.5) exact vs FP64 ref (max_err=%g)!\n", max_e);
+            // Verify register-fused hc4_inject_add(..., &ablate) is 100% bit-exact vs hc4_ablate_subspace + hc4_inject_add!
+            std::vector<__nv_bfloat16> h_hy((size_t)T * kHCDim);
+            std::vector<float> h_iw((size_t)T * kHC);
+            for (auto& x : h_hy) x = __float2bfloat16((rand_uniform01(rng) - 0.5f) * 2.0f);
+            for (auto& x : h_iw) x = (rand_uniform01(rng) - 0.5f) * 2.0f;
+            GpuBuf d_hy_ref, d_hy_fus, d_y_raw, d_iw;
+            d_hy_ref.alloc(h_hy.size() * 2); d_hy_fus.alloc(h_hy.size() * 2);
+            d_y_raw.alloc(h_y.size() * 2);   d_iw.alloc(h_iw.size() * 4);
+            CUDA_CHECK(cudaMemcpy(d_hy_ref.ptr, h_hy.data(), d_hy_ref.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_hy_fus.ptr, h_hy.data(), d_hy_fus.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_y_raw.ptr,  h_y.data(),  d_y_raw.bytes,  cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_iw.ptr,     h_iw.data(), d_iw.bytes,     cudaMemcpyHostToDevice));
+            hc4_inject_add(d_hy_ref.as<__nv_bfloat16>(), d_y.as<__nv_bfloat16>(), d_iw.as<float>(), T, 0, nullptr);
+            AblateSubspace abl_spec{d_u0.as<float>(), d_u1.as<float>(), 1.5f, 1.5f};
+            hc4_inject_add(d_hy_fus.as<__nv_bfloat16>(), d_y_raw.as<__nv_bfloat16>(), d_iw.as<float>(), T, 0, &abl_spec);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<uint16_t> hy_ref(h_hy.size()), hy_fus(h_hy.size());
+            CUDA_CHECK(cudaMemcpy(hy_ref.data(), d_hy_ref.ptr, d_hy_ref.bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hy_fus.data(), d_hy_fus.ptr, d_hy_fus.bytes, cudaMemcpyDeviceToHost));
+            if (std::memcmp(hy_ref.data(), hy_fus.data(), hy_ref.size() * sizeof(uint16_t)) != 0) {
+                fprintf(stderr, "FAIL register-fused hc4_inject_add ablate bit-exactness!\n");
+                cublasDestroy(cb);
+                return false;
+            }
+            fprintf(stderr, "  [PASS] hc4_ablate_subspace + fused hc4_inject_add (T=16, rank=2, alpha=1.5) 0-ULP exact (max_err=%g)!\n", max_e);
         }
 
         // Test 9: DFlash2 GQA-8 Shared-KV Split-14 Tensor Core sliding-window attention (pa = 100, 2048, 5000)!
@@ -8324,11 +8318,9 @@ void Engine::run_profile(int prefill_len) {
                                        fp8_scr, 1, stream_main_, lw.has_ablate ? &lw.ablate : nullptr);
                     attn_mixed_ready = true;
                 } else {
-                    if (lw.has_ablate) {
-                        hc4_ablate_subspace(ws_block_out_.as<__nv_bfloat16>(), lw.ablate.u0, lw.ablate.u1,
-                                            lw.ablate.alpha0, lw.ablate.alpha1, 1, stream_main_);
-                    }
-                    hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(), ws_inject_w_.as<float>(), 1, stream_main_);
+                    hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(),
+                                   ws_inject_w_.as<float>(), 1, stream_main_,
+                                   lw.has_ablate ? &lw.ablate : nullptr);
                     attn_mixed_ready = false;
                 }
                 if (l == stop_layer && stop_stage == 6) goto done_cap;
@@ -8367,7 +8359,7 @@ void Engine::run_profile(int prefill_len) {
             return med;
         };
 
-        // Measure key prefix points + single-layer marginal diffs (L4 non-LoRA GDN, L8 LoRA GDN, L11 LoRA QSA, Final)
+        // Measure key prefix points + single-layer marginal diffs (L4 stock GDN, L8 subspace GDN, L11 subspace QSA, Final)
         double p_emb   = capture_prefix_b1(0, 0);
         double p_l0e   = capture_prefix_b1(0, 6);
         double p_l1ple = capture_prefix_b1(1, 1);
@@ -8397,11 +8389,11 @@ void Engine::run_profile(int prefill_len) {
 
         fprintf(stderr, "[phase0] PREFIX B1 (in-graph marginal, ms):\n");
         fprintf(stderr, "  Embed=%.4f | L0_tot=%.4f | PLE(L1)=%.4f\n", p_emb, p_l0e - p_emb, p_l1ple - p_l0e);
-        fprintf(stderr, "  L4(no-LoRA GDN): GDN=%.4f | HC4_mlp=%.4f | MoE=%.4f | HC4_nxt=%.4f | sum=%.4f\n",
+        fprintf(stderr, "  L4(stock    GDN): GDN=%.4f | HC4_mlp=%.4f | MoE=%.4f | HC4_nxt=%.4f | sum=%.4f\n",
                 p_l4gdn - p_l4s, p_l4hc1 - p_l4gdn, p_l4moe - p_l4hc1, p_l4hc2 - p_l4moe, p_l4hc2 - p_l4s);
-        fprintf(stderr, "  L8(LoRA    GDN): GDN=%.4f | HC4_mlp=%.4f | MoE=%.4f | HC4_nxt=%.4f | sum=%.4f\n",
+        fprintf(stderr, "  L8(subspace GDN): GDN=%.4f | HC4_mlp=%.4f | MoE=%.4f | HC4_nxt=%.4f | sum=%.4f\n",
                 p_l8gdn - p_l8s, p_l8hc1 - p_l8gdn, p_l8moe - p_l8hc1, p_l8hc2 - p_l8moe, p_l8hc2 - p_l8s);
-        fprintf(stderr, "  L11(LoRA   QSA): QSA=%.4f | HC4_mlp=%.4f | MoE=%.4f | HC4_nxt=%.4f | sum=%.4f\n",
+        fprintf(stderr, "  L11(subsp.  QSA): QSA=%.4f | HC4_mlp=%.4f | MoE=%.4f | HC4_nxt=%.4f | sum=%.4f\n",
                 p_l11q - p_l11s, p_l11hc1 - p_l11q, p_l11moe - p_l11hc1, p_l11hc2 - p_l11moe, p_l11hc2 - p_l11s);
         fprintf(stderr, "  Final: final_hc=%.4f | lm_head=%.4f | argmax=%.4f | 40L_end=%.3f -> full=%.3f\n",
                 p_40_1 - p_40_0, p_40_2 - p_40_1, p_40_3 - p_40_2, p_40_0, p_40_3);
@@ -8483,8 +8475,9 @@ void Engine::run_profile(int prefill_len) {
                                        fp8_scr, Bp, stream_main_, lw.has_ablate ? &lw.ablate : nullptr);
                     amr = true;
                 } else {
-                    if (lw.has_ablate) hc4_ablate_subspace(ws_block_out_.as<__nv_bfloat16>(), lw.ablate.u0, lw.ablate.u1, lw.ablate.alpha0, lw.ablate.alpha1, Bp, stream_main_);
-                    hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(), ws_inject_w_.as<float>(), Bp, stream_main_);
+                    hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(),
+                                   ws_inject_w_.as<float>(), Bp, stream_main_,
+                                   lw.has_ablate ? &lw.ablate : nullptr);
                     amr = false;
                 }
             }
@@ -8727,11 +8720,9 @@ void Engine::run_profile(int prefill_len) {
                                    &attn_mixed_preamax);
                 attn_mixed_ready = true;
             } else {
-                if (lw.has_ablate) {
-                    hc4_ablate_subspace(ws_block_out_.as<__nv_bfloat16>(), lw.ablate.u0, lw.ablate.u1,
-                                        lw.ablate.alpha0, lw.ablate.alpha1, T, stream_main_);
-                }
-                hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(), ws_inject_w_.as<float>(), T, stream_main_);
+                hc4_inject_add(ws_hyper_.as<__nv_bfloat16>(), ws_block_out_.as<__nv_bfloat16>(),
+                               ws_inject_w_.as<float>(), T, stream_main_,
+                               lw.has_ablate ? &lw.ablate : nullptr);
                 attn_mixed_ready = false;
                 attn_mixed_preamax = false;
             }

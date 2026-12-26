@@ -183,10 +183,11 @@ public:
 
     bool load(const std::string& target_dir,
               const std::string& dflash2_dir,
-              const std::string& lora_dir,
+              const std::string& subspace_path,
               DenseDType dense_dtype,
               std::string& err,
-              bool enable_vision = true);
+              bool enable_vision = true,
+              float subspace_alpha = 1.0f);
 
     __nv_bfloat16* embed_tokens = nullptr; // [248320, 2048] BF16
     DenseMat lm_head;                      // [248320, 2048] BF16 or FP8
@@ -196,6 +197,8 @@ public:
     VisionWeights vision;
     PleDiskReader ple_disk;
     int ablate_layers_loaded = 0;
+    int ablate_rank = 0;
+    float ablate_alpha_scale = 1.0f;
 
     DenseDType dense_dtype() const { return dense_dtype_; }
     size_t vram_bytes() const { return vram_bytes_; }

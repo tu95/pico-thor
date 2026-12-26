@@ -37,8 +37,10 @@ else
     DFLASH2_DIR=""
 fi
 
-if [[ -n "${PICO_MUSE_SUBSPACE:-}" ]]; then
+if [[ -n "${PICO_MUSE_SUBSPACE:-}" && "${PICO_MUSE_SUBSPACE}" != "off" ]]; then
     SUBSPACE_PATH="$PICO_MUSE_SUBSPACE"
+elif [[ -f "$MODEL_DIR/abliteration_edit.safetensors" ]]; then
+    SUBSPACE_PATH="$MODEL_DIR/abliteration_edit.safetensors"
 elif [[ -f "$MUSE_ROOT/abliteration_edit.safetensors" ]]; then
     SUBSPACE_PATH="$MUSE_ROOT/abliteration_edit.safetensors"
 else
@@ -47,7 +49,8 @@ fi
 
 SUBSPACE_ALPHA="${PICO_MUSE_SUBSPACE_ALPHA:-}"
 EFFORT="${PICO_EFFORT:-low}"
-MAX_CONTEXT="${PICO_MAX_CONTEXT:-1048576}"
+MAX_CONTEXT="${PICO_MAX_CONTEXT:-262144}"
+MAX_SLOTS="${PICO_MAX_SLOTS:-4}"
 ALIAS="${PICO_ALIAS:-muse-glimmer-1.5-30b}"
 HOST="${PICO_HOST:-0.0.0.0}"
 PORT="${PICO_PORT:-8000}"
@@ -68,11 +71,12 @@ if [[ -n "$API_KEY" ]]; then
     OPT_ARGS+=(--api-key "$API_KEY")
 fi
 
-# Single native C++20 binary: Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 + Pairwise-DDTree/SAM + 1M BF16 KV + HTTP/SSE API (zero Python)
+# Single native C++20 binary: Muse-Glimmer-1.5-30B-NVFP4 / Coder393 + DFlash-2 + 50L Vision + Pairwise-DDTree/SAM + 4x262K / 1M BF16 KV + HTTP/SSE API (zero Python)
 exec "$ROOT_DIR/build/pico-muse" \
     --model "$MODEL_DIR" \
     ${OPT_ARGS[@]+"${OPT_ARGS[@]}"} \
     --effort "$EFFORT" \
+    --max-slots "$MAX_SLOTS" \
     --max-context "$MAX_CONTEXT" \
     --serve-http \
     --host "$HOST" \
