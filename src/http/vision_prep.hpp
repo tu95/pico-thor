@@ -25,6 +25,11 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+class VisionOverloadedError : public VisionInputError {
+public:
+    using VisionInputError::VisionInputError;
+};
+
 struct ProcessedImage {
     int32_t token_offset = 0;
     int32_t grid_t = 1;

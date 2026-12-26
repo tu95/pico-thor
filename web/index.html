@@ -5,25 +5,26 @@
 <meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>pico-thor</title>
-<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
-<link rel="icon" href="web/favicon-32.png" type="image/png" sizes="32x32">
-<link rel="apple-touch-icon" href="web/apple-touch-icon.png" sizes="180x180">
+<link rel="icon" href="web/favicon.svg?v=0140" type="image/svg+xml">
+<link rel="icon" href="web/favicon-32.png?v=0140" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="web/apple-touch-icon.png?v=0140" sizes="180x180">
 <link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="web/app.css?v=0212">
-<script defer src="web/logs.js"></script>
-<script src="web/i18n-en.js?v=0212"></script>
-<script src="web/i18n-zh.js?v=0212"></script>
-<script src="web/i18n-es.js?v=0212"></script>
-<script src="web/i18n-ru.js?v=0212"></script>
-<script src="web/i18n.js"></script>
-<script defer src="web/bench.js?v=0212"></script>
-<script defer src="web/app.js?v=0212"></script>
+<link rel="stylesheet" href="web/app.css?v=0140">
+<script defer src="web/logs.js?v=0140"></script>
+<script src="web/i18n-en.js?v=0140"></script>
+<script src="web/i18n-zh.js?v=0140"></script>
+<script src="web/i18n-es.js?v=0140"></script>
+<script src="web/i18n-ru.js?v=0140"></script>
+<script src="web/i18n.js?v=0140"></script>
+<script defer src="web/bench.js?v=0140"></script>
+<script defer src="web/api-hub.js?v=0140"></script>
+<script defer src="web/app.js?v=0140"></script>
 </head>
 <body>
 
 <header class="top">
-  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">pico-thor</span></div>
+  <div class="brand"><img src="web/mark.svg?v=0140" alt=""><span class="wordmark">pico-thor</span></div>
   <div class="crumb">
     <span class="crumb-sep" aria-hidden="true">/</span>
     <span class="model" id="model"></span>
@@ -31,13 +32,15 @@
     <button type="button" class="unload" id="unload" hidden data-i18n="static.main.unload">Unload</button>
   </div>
   <span class="grow"></span>
-  <button type="button" class="unload" id="btn-bench" data-i18n="tabs.bench">Benchmark</button>
-  <span class="sp">
-    <span class="lab"><span class="state" id="state" data-s="offline" data-i18n="static.main.connecting">Connecting</span><span class="state" id="pct" data-s="loading" hidden></span></span>
+  <span class="sp" data-s="idle">
+    <span class="lab"><span class="state" id="state" data-s="idle" data-i18n="static.main.connecting">Connecting</span><span class="state" id="pct" data-s="loading" hidden></span></span>
     <span class="pbar" id="pbar" hidden><i></i></span>
   </span>
-  <span class="where" id="host"></span>
-  <select class="lang" id="lang" aria-label="Language" data-i18n-aria-label="static.language"><option value="zh">中文</option><option value="en">English</option><option value="es">Español</option><option value="ru">Русский</option></select>
+  <div class="pd-top" id="top-pd" hidden></div>
+  <button type="button" class="unload" id="btn-api" data-i18n="tabs.api">API &amp; Key</button>
+  <button type="button" class="unload" id="btn-bench" data-i18n="tabs.bench">Benchmark</button>
+  <span class="where" id="host" hidden></span>
+  <select class="lang" id="lang" aria-label="Language" data-i18n-aria-label="static.language"><option value="en">English</option><option value="zh">中文</option><option value="es">Español</option><option value="ru">Русский</option></select>
   <span class="where" id="keyed" hidden data-i18n="static.main.apiKey">API key</span>
 </header>
 
@@ -48,21 +51,22 @@
 </form>
 
 <main>
-  <!-- decode, prefill and unified-memory GPU overview -->
+  <!-- 4-KPI big-number ribbon + decode, prefill and unified-memory GPU overview -->
   <section class="hero" aria-label="Speed and GPU status" data-i18n-aria-label="static.main.heroAriaLabel">
+    <div class="hero-kpis" id="hero-kpis"></div>
     <div class="col dec">
-      <div class="hd"><div class="k" id="dec-k" data-i18n="static.main.decode">Decode</div><div class="v big" id="dec-v">-</div><div class="sub" id="dec-sub"></div></div>
+      <div class="hd"><div class="k" id="dec-k" data-i18n="static.main.decode">Decode</div><div class="v big" id="dec-v">0<small>tok/s</small></div><div class="sub" id="dec-sub"></div></div>
       <div class="ch big" id="dec-chart"></div>
     </div>
     <div class="col pc">
-      <div class="hd"><div class="k" id="pre-k" data-i18n="static.main.prefill">Prefill</div><div class="v mid" id="pre-v">-</div><div class="sub" id="pre-sub"></div></div>
+      <div class="hd"><div class="k" id="pre-k" data-i18n="static.main.prefill">Prefill</div><div class="v mid" id="pre-v">0<small>tok/s</small></div><div class="sub" id="pre-sub"></div></div>
       <div class="ch big" id="pre-chart"></div>
     </div>
     <div class="none" id="none" hidden></div>
     <div class="col gpu-hero" id="gpu-hero"></div>
   </section>
 
-  <!-- details panel: Requests | Slots | Hardware | Logs | Benchmark -->
+  <!-- details panel: Requests | Slots | Hardware | Logs | Benchmark | API & Agent | Inspector -->
   <section class="panel" id="panel" aria-label="Details" data-i18n-aria-label="static.main.details">
     <nav class="tabs" aria-label="Details" data-i18n-aria-label="static.main.details">
       <div id="tabs" role="tablist"></div>
@@ -81,6 +85,8 @@
         <div id="log" role="log" aria-live="off" tabindex="0"></div>
       </section>
       <section class="pane bench" id="p-bench" role="tabpanel" hidden></section>
+      <section class="pane api-pane" id="p-api" role="tabpanel" hidden></section>
+      <section class="pane mon-pane" id="p-mon" role="tabpanel" hidden></section>
     </div>
   </section>
 
@@ -90,8 +96,8 @@
 <footer class="tail">
   <button type="button" class="ticker" id="ticker" title="Open the logs (L)" data-i18n-title="static.main.openLogsTitle"><span id="ticker-t"></span></button>
   <button type="button" class="tot" id="totals" title="Pricing and totals" data-i18n-title="static.main.pricingAndTotals"></button>
-  <a class="tot" id="monitor" href="api-monitor" title="Every request with its input, answer and reasoning" data-i18n-title="static.main.requestsLinkTitle" data-i18n="static.main.requests">Requests</a>
-  <button type="button" class="heart" id="support" title="Support Basalt" data-i18n-title="static.main.supportBasalt" aria-label="Support Basalt" data-i18n-aria-label="static.main.supportBasalt"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 14s-5.5-3.4-5.5-7.4A3 3 0 0 1 8 4.6a3 3 0 0 1 5.5 2c0 4-5.5 7.4-5.5 7.4z" fill="currentColor"/></svg></button>
+  <button type="button" class="tot" id="monitor" title="Every request with its input, answer and reasoning" data-i18n-title="static.main.requestsLinkTitle" data-i18n="tabs.monitor">Inspector</button>
+  <button type="button" class="heart" id="support" title="About pico-thor console" data-i18n-title="static.main.about_pico" aria-label="About pico-thor console" data-i18n-aria-label="static.main.about_pico"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M9.2 1.5 3.5 9h3.9l-.6 5.5L12.5 7H8.6z" fill="currentColor"/></svg></button>
 </footer>
 
 </body>

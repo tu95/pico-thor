@@ -6,7 +6,7 @@
 > - **Track A2 — Dual-Thor `PP=2` `Qwen4-35B-A3B-NVFP4`** (`2× Thor` over `2.5GbE / 5GbE / 10GbE`, `build/pico-qwen4`, `qwen4-pp1.service` on Node 1 + `qwen4.service` on Node 2, Wave-C2 Zero-Copy `14,518 tok/s` Prefill + `8×262K` + Vision + Web UI)
 > - **Track B — Single-Thor `Muse-Glimmer-1.5-30B`** (`1× Thor`, `build/pico-muse`, `muse.service`, `Coder393 4×262K + 50L BF16 Vision` OR `NVFP4 1×1M` 100% BF16 KV + Zero-LoRA Orthogonal Abliteration)
 >
-> Execute **Steps 1 → 6** autonomously in order. Every command works even on a **brand-new stock CUDA 12.x DRIVE OS Thor car unit with NO `nvcc`, NO `g++`, NO `curl`, and NO Python runtime dependencies** (Release `v0.13.0` bundles user-space CUDA 13.5.1 + cuBLAS 13.11 + prebuilt `aarch64` `sm_110a` binaries for **BOTH** `build/pico-qwen4` and `build/pico-muse`!).
+> Execute **Steps 1 → 6** autonomously in order. Every command works even on a **brand-new stock CUDA 12.x DRIVE OS Thor car unit with NO `nvcc`, NO `g++`, NO `curl`, and NO Python runtime dependencies** (Release `v0.14.0` bundles user-space CUDA 13.5.1 + cuBLAS 13.11 + prebuilt `aarch64` `sm_110a` binaries for **BOTH** `build/pico-qwen4` and `build/pico-muse`!).
 
 ---
 
@@ -20,7 +20,7 @@ Every URL below is live-verified (`HTTP 200`). **CRITICAL**: Always unset proxy 
 | :--- | :---: | :---: | :---: | :--- | :--- | :--- |
 | **Target Model (NVFP4 + FP8 PLE + 27L ViT)** | **Required** | **Required on BOTH Node 1 & Node 2** *(each loads only its stage layers)* | `~23 GB` disk | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | `https://hf-mirror.com/RadixArk/Qwen4-35B-A3B-NVFP4` | `--model` / `PICO_MODEL_DIR` |
 | **DFlash2-Agent Drafter (v3, 80 BF16 tensors)** | **Recommended** (`+115%` Agent speed) | **Required on Node 2 ONLY** *(Stage 1 skips drafter)* | `~754 MB` disk | [`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)<br>*(fallback: [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))* | `https://hf-mirror.com/dari-ai/Qwen4-35B-A3B-DFlash2-Agent` | `--dflash2` / `PICO_DFLASH2_DIR` |
-| **Uncensored 26L Rank-2 Orthogonal Subspace Tensor (Zero-LoRA!)** | **Optional** (auto-loaded in `$MODEL_DIR/`) | **Optional** *(if enabled, place in `$MODEL_DIR/` on **BOTH** Node 1 & Node 2)* | **`421 KiB` single file** / **`416 KiB` VRAM** | [`Release v0.13.0 / qwen4-abliteration_edit.safetensors`](https://github.com/tu95/pico-thor/releases/download/v0.13.0/qwen4-abliteration_edit.safetensors)<br>*(Eliminates 138 MB LoRA dir; or extract via `scripts/extract_qwen4_subspace.py`)* | Same (`421 KiB`) | `--subspace` / `PICO_QWEN4_SUBSPACE` |
+| **Uncensored 26L Rank-2 Orthogonal Subspace Tensor (Zero-LoRA!)** | **Optional** (auto-loaded in `$MODEL_DIR/`) | **Optional** *(if enabled, place in `$MODEL_DIR/` on **BOTH** Node 1 & Node 2)* | **`421 KiB` single file** / **`416 KiB` VRAM** | [`Release v0.14.0 / qwen4-abliteration_edit.safetensors`](https://github.com/tu95/pico-thor/releases/download/v0.14.0/qwen4-abliteration_edit.safetensors)<br>*(Eliminates 138 MB LoRA dir; or extract via `scripts/extract_qwen4_subspace.py`)* | Same (`421 KiB`) | `--subspace` / `PICO_QWEN4_SUBSPACE` |
 
 ### Track B — `Muse-Glimmer-1.5-30B` (`build/pico-muse` — Single-Thor `Coder393 4×262K + 50L Vision` or `NVFP4 1×1M` 100% BF16 KV)
 
@@ -57,7 +57,7 @@ done
 
 ---
 
-## 2. Clone `tu95/pico-thor` & Install Release `v0.13.0` CUDA 13.5.1 Runtime + Prebuilt Binaries
+## 2. Clone `tu95/pico-thor` & Install Release `v0.14.0` CUDA 13.5.1 Runtime + Prebuilt Binaries
 
 Run on the Thor unit (or **both** Node 1 and Node 2 for Track A2):
 
@@ -70,7 +70,7 @@ cd pico-thor
 ./scripts/setup_cuda13_thor.sh
 ```
 
-- **Slow GitHub network?** Pass `PICO_GH_MIRROR="https://gh-proxy.com/" ./scripts/setup_cuda13_thor.sh`, or pre-download `pico-thor-cuda13-runtime-v0.13.0.tar.gz` + `SHA256SUMS.txt` from `https://github.com/tu95/pico-thor/releases/tag/v0.13.0` and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/files`.
+- **Slow GitHub network?** Pass `PICO_GH_MIRROR="https://gh-proxy.com/" ./scripts/setup_cuda13_thor.sh`, or pre-download `pico-thor-cuda13-runtime-v0.14.0.tar.gz` + `SHA256SUMS.txt` from `https://github.com/tu95/pico-thor/releases/tag/v0.14.0` and run `./scripts/setup_cuda13_thor.sh --offline-dir /path/to/files`.
 - **Optional rebuild from source**: Only if modifying C++/CUDA source code, run `./scripts/setup_cuda13_thor.sh --with-toolkit` and compile with `make -j$(nproc)` (or `make -j1` if `user.slice` enforces `MemoryHigh=1G`).
 
 ---
@@ -102,7 +102,7 @@ huggingface-cli download dari-ai/Qwen4-35B-A3B-DFlash2-Agent \
 # 3) Optional: LoRA-free 26L Rank-2 orthogonal subspace tensor (ONLY 421 KiB single file, 416 KiB VRAM, auto-loaded from MODEL_DIR!)
 python3 - <<'PY'
 import os, urllib.request
-url = "https://github.com/tu95/pico-thor/releases/download/v0.13.0/qwen4-abliteration_edit.safetensors"
+url = "https://github.com/tu95/pico-thor/releases/download/v0.14.0/qwen4-abliteration_edit.safetensors"
 dst = "models/Qwen4-35B-A3B-NVFP4/abliteration_edit.safetensors"
 op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 with op.open(url, timeout=120) as r, open(dst, "wb") as f:
@@ -198,7 +198,7 @@ PICO_PORT=8000 \
    PICO_PORT=8000 \
    ./install_service.sh --qwen4-pp2 --peer <NODE1_IP>:39655
    ```
-   *(Wait for `install_service.sh` to print `{"status":"ok","version":"0.13.0-cpp","model":"qwen4-35b-a3b","pp_stage":2,"orthogonal_subspace":true,...}`!)*
+   *(Wait for `install_service.sh` to print `{"status":"ok","version":"0.14.0-cpp","model":"qwen4-35b-a3b","pp_stage":2,"orthogonal_subspace":true,...}`!)*
 
 ---
 
@@ -336,5 +336,5 @@ python3 scripts/thor_bench.py http://127.0.0.1:8000/v1 "$MODEL_ID" --no-thinking
 
 Confirm zero `nvmap` / OOM errors in `dmesg | tail -n 20`, then report to the user:
 1. Active deployment mode (**Single-Thor Qwen4**, **Dual-Thor `PP=2` Qwen4 (`pp_stage=2, max_slots=8`)**, or **Single-Thor Muse `1M` BF16 KV**), served model ID, and whether `Uncensored` abliteration is active;
-2. Ready-to-copy client URLs (`http://<thor-ip>:8000/v1` for OpenAI/Codex/Pi/Cursor, `http://<thor-ip>:8000` for Claude Code, plus Web Dashboard `http://<thor-ip>:8000/` when running `pico-qwen4`);
+2. Ready-to-copy client URLs (`http://<thor-ip>:8000/v1` for OpenAI/Codex/Pi/Cursor, `http://<thor-ip>:8000` for Claude Code, plus the 7-tab Zero-Jitter Web Dashboard `http://<thor-ip>:8000/` for both `pico-qwen4` and `pico-muse`, and optional `PICO_API_KEY_FILE` `0600` zero-restart live key rotation);
 3. GPU & host RAM headroom and measured `thor_bench.py` speeds.

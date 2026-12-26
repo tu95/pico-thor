@@ -175,7 +175,7 @@ private:
 struct EngineInfo {
     std::string model_dir;
     std::string alias = "qwen4-35b-a3b";
-    std::string version = "0.13.0-cpp";
+    std::string version = "0.14.0-cpp";
     std::string commit;
     int32_t pp_stage = 0;
     int32_t pp_split = 0;

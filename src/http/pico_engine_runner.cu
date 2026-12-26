@@ -28,7 +28,7 @@ PicoEngineRunner::PicoEngineRunner(pico::Engine& eng, std::string alias)
     const auto& cfg = eng_.config();
     info_.model_dir = cfg.target_dir;
     info_.alias = std::move(alias);
-    info_.version = "0.13.0-cpp";
+    info_.version = "0.14.0-cpp";
     info_.pp_stage = pico::pp_active_stage();
     info_.pp_split = (info_.pp_stage > 0) ? pico::pp_active_split_layer() : 0;
     info_.max_slots = cfg.max_slots;

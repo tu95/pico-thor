@@ -4,12 +4,14 @@
 #include "pp_wire.hpp"
 #include "http/http_server.hpp"
 #include "http/pico_engine_runner.cuh"
+#include "http/security.hpp"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -59,6 +61,8 @@ void print_usage(const char* prog) {
         "  --alias NAME           Served model alias (default: qwen4-35b-a3b)\n"
         "  --web-dir DIR          Web UI assets directory (default: web)\n"
         "  --api-key KEY          Optional API key (Authorization: Bearer / x-api-key)\n"
+        "  --api-key-file FILE    Optional chmod-600 API key file (250ms mtime hot-reload & WebUI live rotate)\n"
+        "  --cors-origin ORIGIN   Optional CORS origin for WebUI/status routes (default: strict same-origin)\n"
         "\n"
         "Dual-Thor PP=2 Pipeline-Parallel Options (2.5GbE / 5GbE / 10GbE):\n"
         "  --pp-stage 0|1|2       0=Single-Thor (default), 1=Stage 1 Worker (L0..20+PLE), 2=Stage 2 Head (L21..39+ViT+DFlash2+HTTP)\n"
@@ -66,6 +70,7 @@ void print_usage(const char* prog) {
         "  --pp-bind ADDR         Stage 1 TCP bind address (default: 0.0.0.0)\n"
         "  --pp-port N            Stage 1 TCP port (default: 39655)\n"
         "  --pp-allow-peer IP     Optional Stage 1 peer IPv4 whitelist (default: allow any)\n"
+        "  --pp-token SECRET      Optional Stage 1/2 shared SHA-256 handshake token (or PICO_PP_TOKEN)\n"
         "  --pp-split N           Pipeline split layer 20..23 (default: 21, symmetric 5+5 QSA KV)\n"
         "  --pp-chunk N           Prefill chunk unit tokens 512..8192 (default: 3072)\n"
         "  --pp-depth N           Rolling prefill pipeline depth 2..12 (default: 8)\n"
@@ -179,18 +184,33 @@ struct RunningJob {
 
 int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
     ::signal(SIGPIPE, SIG_IGN);
-    ::unlink(sock_path.c_str());
+    if (sock_path.empty() || sock_path.size() >= sizeof(sockaddr_un{}.sun_path)) {
+        fprintf(stderr, "[pico-qwen4] invalid --serve-sock path length\n");
+        return 1;
+    }
+    struct stat lst{};
+    if (::lstat(sock_path.c_str(), &lst) == 0) {
+        if (!S_ISSOCK(lst.st_mode)) {
+            fprintf(stderr, "[pico-qwen4] refusing to unlink non-socket path: %s\n", sock_path.c_str());
+            return 1;
+        }
+        ::unlink(sock_path.c_str());
+    }
     int sfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (sfd < 0) { perror("socket"); return 1; }
     set_nonblock(sfd);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
-    if (::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    mode_t old_umask = ::umask(0077);
+    int bind_rc = ::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    ::umask(old_umask);
+    if (bind_rc < 0) {
         perror("bind");
         ::close(sfd);
         return 1;
     }
+    (void)::chmod(sock_path.c_str(), 0600);
     if (::listen(sfd, 64) < 0) {
         perror("listen");
         ::close(sfd);
@@ -245,7 +265,12 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
                 }
                 if (c.state == PendingClient::State::HEADER) {
                     size_t nl = c.in_buf.find('\n');
-                    if (nl != std::string::npos) {
+                    if ((nl == std::string::npos && c.in_buf.size() > 65536) ||
+                        (nl != std::string::npos && nl > 65536)) {
+                        write_all_fd(c.fd, "ERR header_too_large\n");
+                        ::close(c.fd);
+                        c.fd = -1;
+                    } else if (nl != std::string::npos) {
                         std::string line = c.in_buf.substr(0, nl);
                         if (!line.empty() && line.back() == '\r') line.pop_back();
                         if (line == "PING") {
@@ -602,6 +627,8 @@ int main(int argc, char** argv) {
     std::string http_alias = "qwen4-35b-a3b";
     std::string http_web_dir = "web";
     std::string http_api_key;
+    std::string http_api_key_file;
+    std::string http_cors_origin;
     bool explicit_dense = false;
     bool explicit_kv    = false;
     bool explicit_slots = false;
@@ -650,6 +677,8 @@ int main(int argc, char** argv) {
         else if (a == "--alias")        http_alias = need("--alias");
         else if (a == "--web-dir")      http_web_dir = need("--web-dir");
         else if (a == "--api-key")      http_api_key = need("--api-key");
+        else if (a == "--api-key-file") http_api_key_file = need("--api-key-file");
+        else if (a == "--cors-origin")  http_cors_origin = need("--cors-origin");
         else if (a == "--pp-stage") {
             int s = std::stoi(need("--pp-stage"));
             if (s < 0 || s > 2) { fprintf(stderr, "[pico-qwen4] --pp-stage must be 0, 1, or 2\n"); return 1; }
@@ -667,6 +696,7 @@ int main(int argc, char** argv) {
             if (!keep_custom_peer_port) pcfg.peer_port = p;
         }
         else if (a == "--pp-allow-peer") pcfg.allow_peer = need("--pp-allow-peer");
+        else if (a == "--pp-token")      pcfg.auth_token = need("--pp-token");
         else if (a == "--pp-split") {
             int sp = std::stoi(need("--pp-split"));
             if (sp < 20 || sp > 23) { fprintf(stderr, "[pico-qwen4] --pp-split must be in 20..23\n"); return 1; }
@@ -949,7 +979,27 @@ int main(int argc, char** argv) {
         hcfg.alias = http_alias;
         hcfg.web_dir = http_web_dir;
         hcfg.api_key = http_api_key;
-        if (hcfg.api_key.empty()) {
+        hcfg.api_key_file = http_api_key_file;
+        hcfg.cors_allow_origin = http_cors_origin;
+        if (hcfg.api_key_file.empty()) {
+            if (const char* env_kf = std::getenv("PICO_API_KEY_FILE"); env_kf && *env_kf) {
+                hcfg.api_key_file = env_kf;
+            }
+        }
+        if (hcfg.cors_allow_origin.empty()) {
+            if (const char* env_co = std::getenv("PICO_CORS_ORIGIN"); env_co && *env_co) {
+                hcfg.cors_allow_origin = env_co;
+            }
+        }
+        if (!hcfg.api_key_file.empty()) {
+            std::string loaded_key, key_err;
+            if (!pico_sec::load_key_file(hcfg.api_key_file, loaded_key, key_err, true)) {
+                fprintf(stderr, "[pico-qwen4-http] FATAL: invalid --api-key-file: %s\n", key_err.c_str());
+                runner.stop();
+                return 1;
+            }
+            hcfg.api_key = std::move(loaded_key);
+        } else if (hcfg.api_key.empty()) {
             const char* env_key = std::getenv("PICO_API_KEY");
             if (env_key && *env_key) hcfg.api_key = env_key;
         }

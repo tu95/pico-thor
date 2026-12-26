@@ -1,4 +1,5 @@
 #include "metrics_store.hpp"
+#include "security.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -617,12 +618,15 @@ void MetricsStore::wait_state_tick(uint64_t& last_seq, int timeout_ms,
 // Logs
 // ============================================================================
 void MetricsStore::log(const std::string& src, const std::string& lvl, const std::string& msg) {
+    const std::string clean = pico_sec::sanitize_log_msg(msg, pico_sec::kMaxLogMsgBytes);
+    const std::string clean_src = pico_sec::sanitize_log_msg(src, 32);
+    const std::string clean_lvl = pico_sec::sanitize_log_msg(lvl, 16);
     // Also mirror to stderr so systemd journald keeps full persistent logs
-    std::fprintf(stderr, "[%s] %s\n", src.c_str(), msg.c_str());
+    std::fprintf(stderr, "[%s] %s\n", clean_src.c_str(), clean.c_str());
     std::fflush(stderr);
     {
         std::lock_guard<std::mutex> lk(log_mu_);
-        logs_.push_back(LogEntry{next_log_id_++, now_epoch_sec(), src, lvl, msg});
+        logs_.push_back(LogEntry{next_log_id_++, now_epoch_sec(), clean_src, clean_lvl, clean});
         if (logs_.size() > kMaxLogs) logs_.pop_front();
     }
     log_cv_.notify_all();
@@ -1031,6 +1035,7 @@ ojson MetricsStore::build_basalt_state(const EngineTelemetry& tel) const {
     ojson models = ojson::array();
 
     ojson engine = ojson{
+        {"name", "pico-thor"},
         {"model", info_.alias},
         {"version", info_.version},
         {"commit", info_.commit},
@@ -1058,6 +1063,15 @@ ojson MetricsStore::build_basalt_state(const EngineTelemetry& tel) const {
         });
     }
 
+    int64_t pf_done_sum = 0;
+    int64_t pf_tot_sum = 0;
+    for (const auto& s : tel.slots) {
+        if (s.is_processing && s.state == "prefill" && s.prompt_tokens > 0) {
+            pf_done_sum += std::clamp<int64_t>(s.prefill_done, 0, s.prompt_tokens);
+            pf_tot_sum += s.prompt_tokens;
+        }
+    }
+
     ojson live = ojson{
         {"state", tel.live_state},
         {"phase", (active_slots == 1 && tel.live_state == "generating") ? live_phase_ : ""},
@@ -1067,6 +1081,15 @@ ojson MetricsStore::build_basalt_state(const EngineTelemetry& tel) const {
         {"queue", std::move(queue_arr)},
         {"slots", ojson{{"active", active_slots}, {"total", total_slots}}},
     };
+    if (pf_tot_sum > 0) {
+        const double pct = std::clamp(100.0 * static_cast<double>(pf_done_sum) / static_cast<double>(pf_tot_sum),
+                                      0.0, 100.0);
+        live["prefill_progress"] = ojson{
+            {"done", pf_done_sum},
+            {"total", pf_tot_sum},
+            {"percent", std::round(pct * 10.0) / 10.0},
+        };
+    }
 
     ojson reqs = ojson::array();
     for (const auto& r : recent_reqs_) {
@@ -1302,8 +1325,7 @@ std::string MetricsStore::monitor_begin(const std::string& path, const std::stri
             rec.tools = extract_offered_tools(req_body["tools"]);
         }
     }
-    std::string raw_in = req_body.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
-    auto [trunc_in, cut] = truncate_monitor(raw_in);
+    auto [trunc_in, cut] = pico_sec::bounded_json_dump(req_body, pico_sec::kMaxMonitorDumpBytes, 2);
     rec.input = std::move(trunc_in);
     rec.input_truncated = cut;
 
@@ -1375,8 +1397,7 @@ void MetricsStore::monitor_record_tool_call(const std::string& id,
 void MetricsStore::monitor_set_json_response(const std::string& id, int http_status,
                                              const ojson& resp_obj, const std::string& err_msg) {
     if (id.empty()) return;
-    std::string raw = resp_obj.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-    auto [body, cut] = truncate_monitor(raw);
+    auto [body, cut] = pico_sec::bounded_json_dump(resp_obj, pico_sec::kMaxMonitorDumpBytes, -1);
     std::lock_guard<std::mutex> lk(mon_mu_);
     for (auto it = mon_records_.rbegin(); it != mon_records_.rend(); ++it) {
         if (it->id == id) {

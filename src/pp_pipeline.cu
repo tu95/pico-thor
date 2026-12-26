@@ -1,6 +1,7 @@
 #include "pp_pipeline.cuh"
 #include "pp_peak.hpp"
 #include "pp_wire.hpp"
+#include "http/security.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
@@ -147,6 +148,37 @@ inline bool pp_prof_enabled() {
     static const bool en = (std::getenv("PICO_PP_PROF") != nullptr &&
                             std::atoi(std::getenv("PICO_PP_PROF")) != 0);
     return en;
+}
+
+constexpr uint32_t kPpAuthMagic = 0x50504155u;  // "PPAU"
+
+inline bool pp_stage1_verify_token(int fd, const std::string& token) {
+    if (token.empty()) return true;
+    struct timeval tv_short{3, 0};
+    struct timeval tv_zero{0, 0};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_short, sizeof(tv_short));
+    uint8_t frame[36]{};
+    try {
+        io_exact(fd, false, frame, sizeof(frame));
+    } catch (...) {
+        return false;
+    }
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_zero, sizeof(tv_zero));
+    uint32_t magic = 0;
+    std::memcpy(&magic, frame, 4);
+    if (magic != kPpAuthMagic) return false;
+    const auto expected = pico_sec::sha256_digest(token);
+    return pico_sec::constant_time_bytes_eq(frame + 4, expected.data(), 32);
+}
+
+inline void pp_stage2_send_token(int fd, const std::string& token) {
+    if (token.empty()) return;
+    uint8_t frame[36]{};
+    const uint32_t magic = kPpAuthMagic;
+    std::memcpy(frame, &magic, 4);
+    const auto digest = pico_sec::sha256_digest(token);
+    std::memcpy(frame + 4, digest.data(), 32);
+    io_exact(fd, true, frame, sizeof(frame));
 }
 
 } // namespace
@@ -1233,8 +1265,15 @@ void PdBench::serve_stage1(Engine& e) {
         has_allow = true;
     }
 
-    fprintf(stderr, "[pico-qwen4-pp2] Stage 1 ready on %s:%d (layers 0..%d, max_slots=%d, wire_mode=%d, GPU 0-bit codec verified)\n",
-            pcfg.bind_host.c_str(), pcfg.port, split_l - 1, e.config().max_slots, pp_wire::wire_omp_threads());
+    if (pcfg.bind_host == "0.0.0.0" && !has_allow && pcfg.auth_token.empty()) {
+        fprintf(stderr,
+                "[pico-qwen4-pp2] SECURITY WARNING: Stage 1 listening on 0.0.0.0:%d without --pp-allow-peer or --pp-token; "
+                "use --pp-bind <LAN_IP> --pp-allow-peer <STAGE2_IP> --pp-token <SECRET> on shared networks.\n",
+                pcfg.port);
+    }
+    fprintf(stderr, "[pico-qwen4-pp2] Stage 1 ready on %s:%d (layers 0..%d, max_slots=%d, wire_mode=%d, auth=%s, GPU 0-bit codec verified)\n",
+            pcfg.bind_host.c_str(), pcfg.port, split_l - 1, e.config().max_slots, pp_wire::wire_omp_threads(),
+            pcfg.auth_token.empty() ? "off" : "sha256");
     std::puts("STAGE_1_READY");
     std::fflush(stdout);
 
@@ -1284,6 +1323,11 @@ void PdBench::serve_stage1(Engine& e) {
         }
         char peer_ip[INET_ADDRSTRLEN]{};
         inet_ntop(AF_INET, &peer_addr.sin_addr, peer_ip, sizeof(peer_ip));
+        if (!pp_stage1_verify_token(fd, pcfg.auth_token)) {
+            fprintf(stderr, "[pico-qwen4-pp2] Rejected unauthenticated Stage 2 peer %s (invalid --pp-token)\n", peer_ip);
+            close(fd);
+            continue;
+        }
         const bool zc_on = pp_wire::configure_pp_socket(fd, true);
         fprintf(stderr, "[pico-qwen4-pp2] Stage 1 connected to Stage 2 peer %s (SO_ZEROCOPY=%d, split=%d, wire_mode=%d)\n",
                 peer_ip, static_cast<int>(zc_on), pp_wire::pp_split_layer(), pp_wire::wire_omp_threads());
@@ -1525,14 +1569,24 @@ void PdBench::serve_stage1(Engine& e) {
                         if (!pos) { sh_prev[slot][0] = -1; sh_prev[slot][1] = -1; }
                         if (cmd.image) {
                             io_exact(fd, false, cmd.vis_meta, sizeof(cmd.vis_meta));
+                            int total_vis = cmd.vis_meta[0];
                             int num = cmd.vis_meta[1];
-                            require_pp(num > 0 && num <= 1024, "PP visual num");
+                            require_pp(total_vis >= n && total_vis <= max_ctx &&
+                                       num > 0 && num <= pico_sec::kMaxImagesPerRequest,
+                                       "PP visual meta");
                             cmd.imgs.resize(static_cast<size_t>(num));
+                            int64_t cum_merged = 0;
                             for (int k = 0; k < num; ++k) {
                                 io_exact(fd, false, cmd.imgs[k].a, sizeof(cmd.imgs[k].a));
                                 int gh = cmd.imgs[k].a[2], gw = cmd.imgs[k].a[3], gt = cmd.imgs[k].a[1];
-                                require_pp(gt == 1 && gh > 0 && gh <= 32768 && gw > 0 && gw <= 32768 && !(gh % 2) && !(gw % 2), "PP grid");
-                                size_t bsz = static_cast<size_t>(gt) * (gh / 2) * (gw / 2) * kHidden * 2;
+                                require_pp(gt == 1 && gh >= 2 && gh <= 8192 && gw >= 2 && gw <= 8192 &&
+                                           !(gh % 2) && !(gw % 2),
+                                           "PP grid");
+                                const int64_t merged = static_cast<int64_t>(gh / 2) * static_cast<int64_t>(gw / 2);
+                                require_pp(merged > 0 && merged <= total_vis && cum_merged + merged <= total_vis,
+                                           "PP grid token budget");
+                                cum_merged += merged;
+                                size_t bsz = static_cast<size_t>(merged) * kHidden * 2;
                                 cmd.imgs[k].bytes.resize(bsz);
                                 io_exact(fd, false, cmd.imgs[k].bytes.data(), bsz);
                             }
@@ -1926,6 +1980,7 @@ void PdBench::pump(Engine& e,
             };
             fd = connect_stage_a();
             require_pp(fd >= 0, "PP Stage 1 peer unavailable");
+            pp_stage2_send_token(fd, pcfg.auth_token);
             fprintf(stderr, "[pico-qwen4-pp2] Connected to Stage 1 peer %s:%d (split=%d, chunk=%d, depth=%d)\n",
                     pcfg.peer_host.c_str(), pcfg.peer_port, split_l, unit, depth);
             rx_ring.attach(fd);

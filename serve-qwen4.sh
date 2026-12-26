@@ -48,6 +48,8 @@ HOST="${PICO_HOST:-0.0.0.0}"
 PORT="${PICO_PORT:-8000}"
 WEB_DIR="${PICO_WEB_DIR:-$ROOT_DIR/web}"
 API_KEY="${PICO_API_KEY:-}"
+API_KEY_FILE="${PICO_API_KEY_FILE:-}"
+CORS_ORIGIN="${PICO_CORS_ALLOW_ORIGIN:-}"
 KV_RAM_CACHE_GB="${PICO_KV_RAM_CACHE_GB:-0}"
 EXTRA_ARGS="${PICO_EXTRA_ARGS:-}"
 
@@ -63,6 +65,12 @@ if [[ -n "$SUBSPACE_ALPHA" ]]; then
 fi
 if [[ -n "$API_KEY" ]]; then
     OPT_ARGS+=(--api-key "$API_KEY")
+fi
+if [[ -n "$API_KEY_FILE" ]]; then
+    OPT_ARGS+=(--api-key-file "$API_KEY_FILE")
+fi
+if [[ -n "$CORS_ORIGIN" ]]; then
+    OPT_ARGS+=(--cors-origin "$CORS_ORIGIN")
 fi
 if [[ -n "$KV_RAM_CACHE_GB" && "$KV_RAM_CACHE_GB" != "0" && "$KV_RAM_CACHE_GB" != "0.0" ]]; then
     OPT_ARGS+=(--kv-ram-cache-gb "$KV_RAM_CACHE_GB")

@@ -3,6 +3,7 @@
 #include "engine.cuh"
 #include "metrics_store.hpp"
 #include "tokenizer.hpp"
+#include "../src/http/security.hpp"
 
 #include "httplib.h"
 #include "json.hpp"
@@ -17,7 +18,9 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -64,34 +67,6 @@ std::filesystem::path resolve_web_root(const std::string& explicit_dir) {
         if (fs::exists(exe_dir.parent_path() / "web" / "index.html")) return exe_dir.parent_path() / "web";
     }
     return fs::path("web");
-}
-
-bool read_file_bytes(const std::filesystem::path& p, std::string& out) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) return false;
-    f.seekg(0, std::ios::end);
-    std::streamoff sz = f.tellg();
-    if (sz < 0) return false;
-    out.resize(static_cast<size_t>(sz));
-    f.seekg(0, std::ios::beg);
-    if (sz > 0) f.read(out.data(), sz);
-    return static_cast<bool>(f);
-}
-
-const char* mime_type_for(const std::string& p) {
-    auto ends = [&](const char* suf) {
-        size_t sl = std::strlen(suf);
-        return p.size() >= sl && p.compare(p.size() - sl, sl, suf) == 0;
-    };
-    if (ends(".html"))  return "text/html; charset=utf-8";
-    if (ends(".css"))   return "text/css; charset=utf-8";
-    if (ends(".js"))    return "application/javascript; charset=utf-8";
-    if (ends(".json"))  return "application/json; charset=utf-8";
-    if (ends(".svg"))   return "image/svg+xml";
-    if (ends(".png"))   return "image/png";
-    if (ends(".ico"))   return "image/x-icon";
-    if (ends(".woff2")) return "font/woff2";
-    return "application/octet-stream";
 }
 
 muse_http::MuseTelemetryView to_tel_view(const muse::MuseTelemetry& t) {
@@ -209,7 +184,8 @@ bool build_multimodal_prompt(const json& msgs,
                              std::vector<int32_t>& out_ids,
                              std::vector<muse::PreprocessedImage>& out_images,
                              std::string& err,
-                             double* out_prep_sec = nullptr) {
+                             double* out_prep_sec = nullptr,
+                             bool allow_local_file = false) {
     auto t0 = std::chrono::steady_clock::now();
     out_images.clear();
     if (msgs.is_array()) {
@@ -221,6 +197,10 @@ bool build_multimodal_prompt(const json& msgs,
                 if (pt != "image_url" && pt != "input_image" && pt != "image") continue;
                 if (!vision_enabled) {
                     err = "Image input received but vision tower is disabled/not loaded";
+                    return false;
+                }
+                if (out_images.size() >= static_cast<size_t>(pico_sec::kMaxImagesPerRequest)) {
+                    err = "Too many images in request (max 64)";
                     return false;
                 }
                 std::string src;
@@ -245,7 +225,7 @@ bool build_multimodal_prompt(const json& msgs,
                     return false;
                 }
                 muse::PreprocessedImage pi;
-                if (!muse::MuseVisionEncoder::preprocess_image_url_or_path(src, pi, err)) {
+                if (!muse::MuseVisionEncoder::preprocess_image_url_or_path(src, pi, err, allow_local_file)) {
                     return false;
                 }
                 out_images.push_back(std::move(pi));
@@ -288,7 +268,11 @@ int main(int argc, char** argv) {
     std::string host = "0.0.0.0";
     std::string alias = "muse-glimmer-1.5-30b";
     std::string api_key;
+    std::string api_key_file;
+    std::string cors_origin;
     if (const char* e = std::getenv("PICO_API_KEY")) api_key = e;
+    if (const char* e = std::getenv("PICO_API_KEY_FILE")) api_key_file = e;
+    if (const char* e = std::getenv("PICO_CORS_ALLOW_ORIGIN")) cors_origin = e;
     int port = 8000;
     int max_ctx = 65536;
     int max_slots = 1;
@@ -337,6 +321,8 @@ int main(int argc, char** argv) {
         else if (a == "--port")        port      = std::atoi(next().c_str());
         else if (a == "--alias")       alias     = next();
         else if (a == "--api-key")     api_key   = next();
+        else if (a == "--api-key-file") api_key_file = next();
+        else if (a == "--cors-origin") cors_origin = next();
         else if (a == "--subspace" || a == "--ablate-subspace") subspace_path = next();
         else if (a == "--subspace-alpha" || a == "--ablate-alpha") subspace_alpha = std::atof(next().c_str());
         else if (a == "--subspace-rank"  || a == "--ablate-rank")  subspace_rank  = std::atoi(next().c_str());
@@ -350,11 +336,21 @@ int main(int argc, char** argv) {
         else if (a == "--help" || a == "-h") {
             printf("Usage: pico-muse --model <dir> [--dflash2 <dir>] [--subspace <abliteration_edit.safetensors>]\n"
                    "       [--subspace-alpha 1.0] [--effort low|medium|high|xhigh] [--max-slots 4] [--max-context 262144]\n"
-                   "       [--web-dir <dir>] [--no-vision] [--kv-disk-dir <dir> --kv-disk-gb 0] [--api-key <token>]\n"
+                   "       [--web-dir <dir>] [--no-vision] [--kv-disk-dir <dir> --kv-disk-gb 0]\n"
+                   "       [--api-key <token>] [--api-key-file <0600-path>] [--cors-origin <origin>]\n"
                    "       [--test-forward | --test-vision <img.png> | --test-ablation | --bench | --bench-prefill |\n"
                    "        --profile | --serve-http --host 0.0.0.0 --port 8000 --alias muse-glimmer-1.5-30b]\n");
             return 0;
         }
+    }
+
+    if (!api_key_file.empty()) {
+        std::string loaded_k, kf_err;
+        if (!pico_sec::load_key_file(api_key_file, loaded_k, kf_err, true)) {
+            fprintf(stderr, "[ERROR] --api-key-file validation failed: %s\n", kf_err.c_str());
+            return 1;
+        }
+        api_key = std::move(loaded_k);
     }
 
     if (model_dir.empty()) {
@@ -390,7 +386,7 @@ int main(int argc, char** argv) {
         }});
         std::vector<int32_t> pids;
         std::vector<muse::PreprocessedImage> imgs;
-        if (!build_multimodal_prompt(msgs, tok, effort, json::array(), json::object(), true, pids, imgs, err)) {
+        if (!build_multimodal_prompt(msgs, tok, effort, json::array(), json::object(), true, pids, imgs, err, nullptr, true)) {
             fprintf(stderr, "[ERROR] Vision prompt build failed: %s\n", err.c_str());
             return 1;
         }
@@ -684,7 +680,7 @@ int main(int argc, char** argv) {
         muse_http::MuseEngineInfo einfo;
         einfo.model_dir     = model_dir;
         einfo.alias         = alias;
-        einfo.version       = "0.13.0-cpp";
+        einfo.version       = "0.14.0-cpp";
         einfo.commit        = "sm110a-262k";
         einfo.max_slots     = eng.max_slots();
         einfo.max_context   = eng.max_context();
@@ -700,21 +696,22 @@ int main(int argc, char** argv) {
             einfo.cuda_version = std::to_string(rt_ver / 1000) + "." + std::to_string((rt_ver % 1000) / 10);
         }
 
-        muse_http::MetricsStore metrics(einfo, !api_key.empty());
+        pico_sec::ApiKeyManager key_mgr(api_key, api_key_file);
+        muse_http::MetricsStore metrics(einfo, key_mgr.enabled());
         auto poll_tel = [&eng]() -> muse_http::MuseTelemetryView {
             return to_tel_view(eng.telemetry());
         };
         metrics.start_sampler(poll_tel);
         metrics.log("srv", "info",
-                    "pico-muse 0.13.0-cpp ready on http://" + host + ":" + std::to_string(port) +
+                    "pico-muse 0.14.0-cpp ready on http://" + host + ":" + std::to_string(port) +
                     " (model=" + alias + ", slots=" + std::to_string(eng.max_slots()) +
                     "x" + std::to_string(eng.max_context()) +
                     ", dflash2=" + (eng.has_dflash() ? "ON" : "OFF") +
                     ", vision=" + (eng.has_vision() ? "ON" : "OFF") +
-                    ", web=" + web_root.string() + ")");
+                    ", auth=" + (key_mgr.enabled() ? "enabled" : "open") + ")");
 
         httplib::Server svr;
-        svr.set_payload_max_length(128ULL * 1024 * 1024);
+        svr.set_payload_max_length(pico_sec::configured_max_body_bytes());
         svr.new_task_queue = [&eng] {
             return new httplib::ThreadPool(static_cast<size_t>(std::max(20, eng.max_slots() * 4 + 12)));
         };
@@ -722,13 +719,15 @@ int main(int argc, char** argv) {
         // Keep-alive timeout (180s) exceeds typical Go reverse-proxy IdleConnTimeout (90s)
         svr.set_keep_alive_max_count(100000);
         svr.set_keep_alive_timeout(180);
-        svr.set_read_timeout(600, 0);
+        svr.set_read_timeout(60, 0);
         svr.set_write_timeout(600, 0);
         g_svr = &svr;
 
         std::atomic<uint64_t> req_counter{0};
         std::atomic<uint64_t> tc_counter{0};
         std::atomic<bool>     bench_busy{false};
+        std::atomic<int>      active_sse{0};
+        const int max_sse_clients = pico_sec::configured_max_sse_clients();
         auto next_call_id = [&tc_counter]() -> std::string {
             char buf[40];
             uint64_t seq = ++tc_counter;
@@ -736,96 +735,63 @@ int main(int argc, char** argv) {
             return std::string(buf);
         };
 
-        auto add_cors = [](httplib::Response& res) {
-            res.set_header("Access-Control-Allow-Origin", "*");
-            res.set_header("Access-Control-Allow-Headers", "*");
-            res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        auto check_auth = [&](const httplib::Request& req, httplib::Response& res,
+                              bool anthropic_fmt = false, bool agent_route = false) -> bool {
+            return pico_sec::check_auth(key_mgr, req, res, cors_origin, anthropic_fmt, agent_route);
         };
 
-        auto check_auth = [&](const httplib::Request& req, httplib::Response& res, bool anthropic_fmt = false) -> bool {
-            if (api_key.empty()) return true;
-            std::string got;
-            if (req.has_header("x-api-key")) {
-                got = req.get_header_value("x-api-key");
-            } else if (req.has_header("Authorization")) {
-                std::string h = req.get_header_value("Authorization");
-                if (h.rfind("Bearer ", 0) == 0 || h.rfind("bearer ", 0) == 0) got = h.substr(7);
-                else got = h;
-            } else if (req.has_param("key")) {
-                got = req.get_param_value("key");
-            }
-            if (got == api_key) return true;
-            res.status = 401;
-            if (anthropic_fmt) {
-                res.set_content(json({{"type", "error"}, {"error", {{"type", "authentication_error"}, {"message", "Invalid API key"}}}}).dump(), "application/json");
+        svr.Options(".*", [&](const httplib::Request& req, httplib::Response& res) {
+            if (pico_sec::is_agent_cors_route(req.path)) {
+                pico_sec::add_agent_cors_headers(res);
             } else {
-                res.set_content(json({{"error", {{"message", "Invalid API key"}, {"type", "authentication_error"}}}}).dump(), "application/json");
+                pico_sec::add_security_headers(res, cors_origin);
             }
-            return false;
-        };
-
-        svr.Options(".*", [&](const httplib::Request&, httplib::Response& res) {
-            add_cors(res);
             res.status = 204;
         });
 
         svr.set_error_handler([&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
+            const bool agent = pico_sec::is_agent_cors_route(req.path);
+            if (agent) {
+                pico_sec::add_agent_cors_headers(res);
+            } else {
+                pico_sec::add_security_headers(res, cors_origin);
+            }
             if (res.status == 404 && res.body.empty()) {
-                fprintf(stderr, "[pico-muse] 404 %s %s\n", req.method.c_str(), req.path.c_str());
-                fflush(stderr);
-                res.set_content(json({{"error", {{"message", "Not found: " + req.path}, {"type", "invalid_request_error"}}}}).dump(),
-                                "application/json");
+                res.set_content(R"json({"error":{"message":"Not found","type":"invalid_request_error"}})json",
+                                "application/json; charset=utf-8");
             }
         });
 
-        // ---- Static Basalt/Retina Web UI Panel (http://<host>:8000/) ----
-        auto serve_static = [&](const std::filesystem::path& p, httplib::Response& res) {
-            std::string bytes;
-            if (!read_file_bytes(p, bytes)) {
-                res.status = 404;
-                res.set_content("Web UI asset not found: " + p.string(), "text/plain; charset=utf-8");
-                return;
-            }
-            add_cors(res);
-            res.set_header("Cache-Control", p.extension() == ".woff2" ? "public, max-age=86400" : "no-cache");
-            res.set_content(std::move(bytes), mime_type_for(p.string()));
-        };
-
+        // ---- Hardened Static Web UI Panel (http://<host>:8000/) ----
         svr.Get("/", [&](const httplib::Request&, httplib::Response& res) {
-            serve_static(web_root / "index.html", res);
+            pico_sec::serve_static_asset_safe(web_root, "index.html", res, cors_origin);
         });
         svr.Get("/api-monitor", [&](const httplib::Request&, httplib::Response& res) {
-            serve_static(web_root / "monitor.html", res);
+            pico_sec::serve_static_asset_safe(web_root, "monitor.html", res, cors_origin);
         });
         svr.Get("/monitor", [&](const httplib::Request&, httplib::Response& res) {
-            serve_static(web_root / "monitor.html", res);
+            pico_sec::serve_static_asset_safe(web_root, "monitor.html", res, cors_origin);
         });
         svr.Get(R"(/web/([A-Za-z0-9._-]+))", [&](const httplib::Request& req, httplib::Response& res) {
-            std::string fname = req.matches[1].str();
-            if (fname.find("..") != std::string::npos) { res.status = 400; return; }
-            serve_static(web_root / fname, res);
+            pico_sec::serve_static_asset_safe(web_root, req.matches[1].str(), res, cors_origin);
         });
         svr.Get(R"(/fonts/([A-Za-z0-9._-]+))", [&](const httplib::Request& req, httplib::Response& res) {
-            std::string fname = req.matches[1].str();
-            if (fname.find("..") != std::string::npos) { res.status = 400; return; }
-            serve_static(web_root / "fonts" / fname, res);
+            pico_sec::serve_static_asset_safe(web_root, std::filesystem::path("fonts") / req.matches[1].str(), res, cors_origin);
         });
         svr.Get("/favicon.ico", [&](const httplib::Request&, httplib::Response& res) {
-            serve_static(web_root / "favicon-32.png", res);
+            pico_sec::serve_static_asset_safe(web_root, "favicon-32.png", res, cors_origin);
         });
 
         // ---- Health & Status & Telemetry & Monitor ----
         auto handle_health = [&](const httplib::Request&, httplib::Response& res) {
-            add_cors(res);
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
-            json j = {
+            ojson j = {
                 {"status", "ok"},
-                {"version", "0.13.0-cpp"},
+                {"version", "0.14.0-cpp"},
                 {"engine", "pico-thor"},
                 {"model", alias},
-                {"api_key", !api_key.empty()},
+                {"api_key", key_mgr.enabled()},
                 {"dflash2", eng.has_dflash()},
                 {"vision", eng.has_vision()},
                 {"vision_vram_gib", (double)eng.vision_vram_bytes() / (1024.0 * 1024.0 * 1024.0)},
@@ -847,14 +813,13 @@ int main(int argc, char** argv) {
                 {"vram_used_gib", (double)(total_b - free_b) / (1024.0 * 1024.0 * 1024.0)},
                 {"vram_total_gib", (double)total_b / (1024.0 * 1024.0 * 1024.0)}
             };
-            res.set_content(j.dump(), "application/json; charset=utf-8");
+            pico_sec::send_sec_json(res, 200, j, cors_origin);
         };
         svr.Get("/health", handle_health);
         svr.Get("/api/health", handle_health);
 
         svr.Get("/health_generate", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+            if (!check_auth(req, res, false, true)) return;
             auto pids = tok.encode("hi", false);
             muse::GenParams gp;
             gp.max_tokens = 1;
@@ -864,17 +829,16 @@ int main(int argc, char** argv) {
             muse::GenStats st;
             eng.generate(pids, gp, st);
             bool ok = st.completion_tokens >= 1;
-            res.status = ok ? 200 : 503;
-            res.set_content(json({{"status", ok ? "ok" : "error"}, {"tokens_generated", st.completion_tokens}, {"prefill_ms", st.prefill_ms}}).dump(),
-                            "application/json; charset=utf-8");
+            pico_sec::send_sec_json(res, ok ? 200 : 503,
+                                    ojson{{"status", ok ? "ok" : "error"}, {"tokens_generated", st.completion_tokens}, {"prefill_ms", st.prefill_ms}},
+                                    cors_origin, true);
         });
 
         svr.Get("/get_model_info", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+            if (!check_auth(req, res, false, true)) return;
             ojson j = {
-                {"model_path", model_dir},
-                {"tokenizer_path", model_dir},
+                {"model_path", alias},
+                {"tokenizer_path", alias},
                 {"served_model_name", alias},
                 {"is_generation", true},
                 {"is_multimodal", eng.has_vision()},
@@ -884,19 +848,21 @@ int main(int argc, char** argv) {
                 {"dflash2", eng.has_dflash()},
                 {"ddtree", eng.has_ddtree()},
                 {"suffix_automaton", eng.has_suffix()},
+                {"orthogonal_subspace", eng.has_subspace()},
+                {"subspace_rank", eng.subspace_rank()},
+                {"subspace_alpha", eng.subspace_alpha()},
                 {"kv_dtype", "bf16"},
                 {"dense_dtype", "nvfp4+fp8+bf16"},
             };
-            res.set_content(j.dump(), "application/json; charset=utf-8");
+            pico_sec::send_sec_json(res, 200, j, cors_origin, true);
         });
 
         svr.Get("/get_server_info", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+            if (!check_auth(req, res, false, false)) return;
             auto tel = poll_tel();
             ojson j = {
                 {"version", einfo.version},
-                {"model_path", model_dir},
+                {"model_path", alias},
                 {"served_model_name", alias},
                 {"host", host},
                 {"port", port},
@@ -906,18 +872,20 @@ int main(int argc, char** argv) {
                 {"dense_dtype", "nvfp4+fp8+bf16"},
                 {"enable_dflash", eng.has_dflash()},
                 {"enable_vision", eng.has_vision()},
+                {"orthogonal_subspace", eng.has_subspace()},
+                {"subspace_rank", eng.subspace_rank()},
+                {"subspace_alpha", eng.subspace_alpha()},
                 {"gpu_name", einfo.gpu_name},
                 {"cuda_version", einfo.cuda_version},
                 {"live_state", tel.live_state},
                 {"queued", static_cast<int>(tel.queue.size())},
                 {"default_effort", effort},
             };
-            res.set_content(j.dump(), "application/json; charset=utf-8");
+            pico_sec::send_sec_json(res, 200, j, cors_origin);
         });
 
         svr.Post("/tokenize", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+            if (!check_auth(req, res, false, true)) return;
             try {
                 json body = json::parse(req.body);
                 std::vector<int32_t> ids;
@@ -931,44 +899,49 @@ int main(int argc, char** argv) {
                     bool add_sp = jget<bool>(body, "add_special_tokens", true);
                     ids = tok.encode(text, add_sp);
                 }
-                res.set_content(json({{"tokens", ids}, {"count", (int)ids.size()}, {"max_model_len", eng.max_context()}}).dump(),
-                                "application/json; charset=utf-8");
+                pico_sec::send_sec_json(res, 200,
+                                        ojson{{"tokens", ids}, {"count", (int)ids.size()}, {"max_model_len", eng.max_context()}},
+                                        cors_origin, true);
             } catch (const std::exception& e) {
-                res.status = 400;
-                res.set_content(json({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}).dump(), "application/json");
+                pico_sec::send_sec_error(res, 400, e.what(), cors_origin, "invalid_request_error", "", true);
             }
         });
 
         svr.Post("/detokenize", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+            if (!check_auth(req, res, false, true)) return;
             try {
                 json body = json::parse(req.body);
                 const json* arr = nullptr;
                 if (body.contains("tokens") && body["tokens"].is_array()) arr = &body["tokens"];
                 else if (body.contains("token_ids") && body["token_ids"].is_array()) arr = &body["token_ids"];
                 if (!arr) throw std::invalid_argument("missing tokens array");
+                if (arr->size() > static_cast<size_t>(eng.max_context())) {
+                    throw std::invalid_argument("tokens array exceeds max_context limit");
+                }
                 std::vector<int32_t> ids;
                 ids.reserve(arr->size());
-                for (const auto& x : *arr) ids.push_back(x.get<int32_t>());
+                for (const auto& x : *arr) {
+                    if (!x.is_number_integer()) throw std::invalid_argument("token IDs must be integers");
+                    int64_t tid = x.get<int64_t>();
+                    if (tid < 0 || tid >= muse::kVocab) throw std::invalid_argument("token ID out of vocab range");
+                    ids.push_back(static_cast<int32_t>(tid));
+                }
                 bool skip_sp = jget<bool>(body, "skip_special_tokens", false);
-                res.set_content(json({{"text", tok.decode(ids, skip_sp)}}).dump(), "application/json; charset=utf-8");
+                pico_sec::send_sec_json(res, 200, ojson{{"text", tok.decode(ids, skip_sp)}}, cors_origin, true);
             } catch (const std::exception& e) {
-                res.status = 400;
-                res.set_content(json({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}).dump(), "application/json");
+                pico_sec::send_sec_error(res, 400, e.what(), cors_origin, "invalid_request_error", "", true);
             }
         });
 
         svr.Post("/flush_cache", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+            if (!pico_sec::check_flush_cache_post(key_mgr, req, res, cors_origin)) return;
             eng.reset_prefix_cache();
             metrics.log("srv", "info", "Prefix cache flushed via /flush_cache");
-            res.set_content(json({{"status", "ok"}, {"flushed", true}}).dump(), "application/json; charset=utf-8");
+            pico_sec::send_sec_json(res, 200, ojson{{"status", "ok"}, {"flushed", true}}, cors_origin);
         });
 
         svr.Get("/metrics", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
+            if (!check_auth(req, res, false, false)) return;
             bool want_json = (req.has_param("format") && req.get_param_value("format") == "json");
             if (!want_json && req.has_header("Accept")) {
                 std::string acc = req.get_header_value("Accept");
@@ -977,45 +950,46 @@ int main(int argc, char** argv) {
                 }
             }
             if (want_json) {
-                res.set_content(metrics.build_basalt_state(poll_tel()).dump(-1, ' ', false, json::error_handler_t::replace),
-                                "application/json; charset=utf-8");
+                pico_sec::send_sec_json(res, 200, metrics.build_basalt_state(poll_tel()), cors_origin);
                 return;
             }
-            res.set_header("Cache-Control", "no-cache");
+            pico_sec::add_security_headers(res, cors_origin);
+            res.set_header("Cache-Control", "no-store");
             res.set_content(metrics.render_prometheus(true), "text/plain; version=0.0.4; charset=utf-8");
         });
 
         auto handle_status = [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
-            res.set_header("Cache-Control", "no-cache");
-            res.set_content(metrics.build_basalt_state(poll_tel()).dump(-1, ' ', false, json::error_handler_t::replace),
-                            "application/json; charset=utf-8");
+            if (!check_auth(req, res, false, false)) return;
+            pico_sec::send_sec_json(res, 200, metrics.build_basalt_state(poll_tel()), cors_origin);
         };
         svr.Get("/status", handle_status);
         svr.Get("/v1/status", handle_status);
         svr.Get("/api/state", handle_status);
 
         svr.Get("/slots", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
-            res.set_content(metrics.build_slots_json(poll_tel()).dump(-1, ' ', false, json::error_handler_t::replace),
-                            "application/json; charset=utf-8");
+            if (!check_auth(req, res, false, false)) return;
+            pico_sec::send_sec_json(res, 200, metrics.build_slots_json(poll_tel()), cors_origin);
         });
 
         svr.Get("/api/extra/version", [&](const httplib::Request&, httplib::Response& res) {
-            add_cors(res);
-            res.set_content(ojson({{"version", einfo.version}, {"commit", einfo.commit}, {"engine", "pico-thor"}}).dump(),
-                            "application/json; charset=utf-8");
+            pico_sec::send_sec_json(res, 200,
+                                    ojson{{"version", einfo.version}, {"commit", einfo.commit}, {"engine", "pico-thor"}},
+                                    cors_origin);
         });
 
         svr.Get("/api/state/stream", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+            if (!check_auth(req, res, false, false)) return;
+            auto lease = std::make_shared<pico_sec::SseLease>(active_sse, max_sse_clients);
+            if (!lease->acquired) {
+                res.set_header("Retry-After", "2");
+                pico_sec::send_sec_error(res, 429, "Too many concurrent SSE streams", cors_origin, "rate_limit_error", "sse_limit");
+                return;
+            }
+            pico_sec::add_security_headers(res, cors_origin);
             res.set_header("Cache-Control", "no-cache");
             res.set_header("X-Accel-Buffering", "no");
             res.set_chunked_content_provider("text/event-stream; charset=utf-8",
-                [&metrics, poll_tel](size_t, httplib::DataSink& sink) -> bool {
+                [&metrics, poll_tel, lease](size_t, httplib::DataSink& sink) -> bool {
                     uint64_t seq = 0;
                     while (!g_stop.load(std::memory_order_acquire)) {
                         ojson st = metrics.build_basalt_state(poll_tel());
@@ -1029,23 +1003,27 @@ int main(int argc, char** argv) {
         });
 
         svr.Get("/api/logs", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
-            int64_t after = req.has_param("after") ? std::strtoll(req.get_param_value("after").c_str(), nullptr, 10) : 0;
-            std::string inst = req.has_param("instance") ? req.get_param_value("instance") : "";
-            res.set_content(metrics.logs_snapshot(after, inst).dump(-1, ' ', false, json::error_handler_t::replace),
-                            "application/json; charset=utf-8");
+            if (!check_auth(req, res, false, false)) return;
+            int64_t after = req.has_param("after") ? std::max<int64_t>(0, std::strtoll(req.get_param_value("after").c_str(), nullptr, 10)) : 0;
+            std::string inst = req.has_param("instance") ? req.get_param_value("instance").substr(0, 64) : "";
+            pico_sec::send_sec_json(res, 200, metrics.logs_snapshot(after, inst), cors_origin);
         });
 
         svr.Get("/api/logs/stream", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
-            int64_t after = req.has_param("after") ? std::strtoll(req.get_param_value("after").c_str(), nullptr, 10) : 0;
-            std::string inst = req.has_param("instance") ? req.get_param_value("instance") : "";
+            if (!check_auth(req, res, false, false)) return;
+            auto lease = std::make_shared<pico_sec::SseLease>(active_sse, max_sse_clients);
+            if (!lease->acquired) {
+                res.set_header("Retry-After", "2");
+                pico_sec::send_sec_error(res, 429, "Too many concurrent SSE streams", cors_origin, "rate_limit_error", "sse_limit");
+                return;
+            }
+            int64_t after = req.has_param("after") ? std::max<int64_t>(0, std::strtoll(req.get_param_value("after").c_str(), nullptr, 10)) : 0;
+            std::string inst = req.has_param("instance") ? req.get_param_value("instance").substr(0, 64) : "";
+            pico_sec::add_security_headers(res, cors_origin);
             res.set_header("Cache-Control", "no-cache");
             res.set_header("X-Accel-Buffering", "no");
             res.set_chunked_content_provider("text/event-stream; charset=utf-8",
-                [&metrics, after, inst](size_t, httplib::DataSink& sink) mutable -> bool {
+                [&metrics, lease, after, inst](size_t, httplib::DataSink& sink) mutable -> bool {
                     ojson init = metrics.logs_snapshot(after, inst);
                     std::string w0 = "data: " + init.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                     if (!sink.write(w0.data(), w0.size())) return false;
@@ -1069,69 +1047,116 @@ int main(int argc, char** argv) {
         });
 
         svr.Get("/api/monitor", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
-            std::string id = req.has_param("id") ? req.get_param_value("id") : "";
+            if (!check_auth(req, res, false, false)) return;
+            std::string id = req.has_param("id") ? req.get_param_value("id").substr(0, 64) : "";
             ojson snap = metrics.monitor_snapshot(id);
             if (!id.empty() && snap.is_null()) {
-                res.status = 404;
-                res.set_content(json({{"error", {{"message", "Request record not found"}, {"type", "not_found"}}}}).dump(),
-                                "application/json; charset=utf-8");
+                pico_sec::send_sec_error(res, 404, "Request record not found", cors_origin, "not_found");
                 return;
             }
-            res.set_content(snap.dump(-1, ' ', false, json::error_handler_t::replace), "application/json; charset=utf-8");
+            pico_sec::send_sec_json(res, 200, snap, cors_origin);
         });
 
         svr.Post("/api/monitor/clear", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+            if (!pico_sec::check_control_post(key_mgr, req, res, cors_origin)) return;
             int rem = metrics.monitor_clear();
-            res.set_content(ojson({{"cleared", true}, {"remaining", rem}}).dump(), "application/json; charset=utf-8");
+            pico_sec::send_sec_json(res, 200, ojson{{"cleared", true}, {"remaining", rem}}, cors_origin);
         });
 
         svr.Post("/api/pricing", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+            if (!pico_sec::check_control_post(key_mgr, req, res, cors_origin)) return;
             try {
                 json body = json::parse(req.body);
-                double pin  = jget<double>(body, "cost_input_per_million", 0.0);
-                double pout = jget<double>(body, "cost_output_per_million", 0.0);
+                if (!body.is_object()) throw std::invalid_argument("body must be a JSON object");
+                auto read_num = [&](const char* k, double def) -> double {
+                    auto it = body.find(k);
+                    if (it == body.end() || it->is_null()) return def;
+                    if (!it->is_number()) throw std::invalid_argument(std::string("field must be numeric: ") + k);
+                    double v = it->get<double>();
+                    if (!std::isfinite(v) || v < 0.0 || v > 1e6) {
+                        throw std::invalid_argument(std::string("field out of range [0, 1e6]: ") + k);
+                    }
+                    return v;
+                };
+                double pin  = read_num("cost_input_per_million", 0.0);
+                double pout = read_num("cost_output_per_million", 0.0);
                 std::optional<double> cw, ch;
-                if (body.contains("cost_cache_write_per_million") && body["cost_cache_write_per_million"].is_number())
-                    cw = body["cost_cache_write_per_million"].get<double>();
-                if (body.contains("cost_cache_hit_per_million") && body["cost_cache_hit_per_million"].is_number())
-                    ch = body["cost_cache_hit_per_million"].get<double>();
+                if (body.contains("cost_cache_write_per_million") && !body["cost_cache_write_per_million"].is_null())
+                    cw = read_num("cost_cache_write_per_million", pin);
+                if (body.contains("cost_cache_hit_per_million") && !body["cost_cache_hit_per_million"].is_null())
+                    ch = read_num("cost_cache_hit_per_million", pin);
                 metrics.set_pricing(pin, pout, cw, ch);
-                res.set_content(ojson({{"ok", true}}).dump(), "application/json; charset=utf-8");
+                pico_sec::send_sec_json(res, 200, ojson{{"ok", true}}, cors_origin);
             } catch (const std::exception& e) {
-                res.status = 400;
-                res.set_content(json({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}).dump(), "application/json");
+                pico_sec::send_sec_error(res, 400, e.what(), cors_origin);
             }
         });
 
         svr.Post("/api/totals-reset", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+            if (!pico_sec::check_control_post(key_mgr, req, res, cors_origin)) return;
             metrics.reset_totals();
-            res.set_content(ojson({{"ok", true}}).dump(), "application/json; charset=utf-8");
+            pico_sec::send_sec_json(res, 200, ojson{{"ok", true}}, cors_origin);
+        });
+
+        // ---- Live Zero-Restart API Endpoint & Password Management (Sparking Parity) ----
+        svr.Get("/api/admin/api-info", [&](const httplib::Request& req, httplib::Response& res) {
+            if (!pico_sec::check_admin_req(key_mgr, req, res, cors_origin, false)) return;
+            const std::string cur_key = key_mgr.current_key();
+            pico_sec::send_sec_json(res, 200, ojson{
+                {"engine", "pico-thor"},
+                {"version", einfo.version},
+                {"model", alias},
+                {"api_key", cur_key},
+                {"api_key_enabled", !cur_key.empty()},
+                {"editable", key_mgr.editable()},
+                {"pd_policy", ojson{{"supported", false}, {"editable", false}}},
+                {"protocols", ojson::array({"openai_chat", "openai_completions", "anthropic_messages", "sglang_ops"})},
+            }, cors_origin);
+        });
+
+        svr.Post("/api/admin/api-key", [&](const httplib::Request& req, httplib::Response& res) {
+            if (!pico_sec::check_admin_req(key_mgr, req, res, cors_origin, true)) return;
+            try {
+                json body = json::parse(req.body);
+                if (!body.is_object()) throw std::invalid_argument("body must be a JSON object");
+                std::string next_key;
+                if (body.value("action", "") == "rotate") {
+                    next_key = "sk-pico-" + pico_sec::sec_random_hex(32);
+                } else if (body.contains("api_key") && body["api_key"].is_string()) {
+                    next_key = pico_sec::trim_ascii(body["api_key"].get<std::string>());
+                } else {
+                    throw std::invalid_argument("provide {\"api_key\":\"...\"} or {\"action\":\"rotate\"}");
+                }
+                std::string kerr;
+                if (!key_mgr.update_live_and_persist(next_key, kerr)) {
+                    pico_sec::send_sec_error(res, 400, kerr, cors_origin);
+                    return;
+                }
+                metrics.set_api_key_enabled(!next_key.empty());
+                metrics.log("srv", "info", "API key updated atomically and hot-reloaded live");
+                pico_sec::send_sec_json(res, 200, ojson{
+                    {"ok", true},
+                    {"api_key", next_key},
+                    {"api_key_enabled", true},
+                }, cors_origin);
+            } catch (const std::exception& e) {
+                pico_sec::send_sec_error(res, 400, e.what(), cors_origin);
+            }
         });
 
         // ---- In-Process Web UI Benchmark Runner (/api/bench) ----
         svr.Post("/api/bench", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+            if (!pico_sec::check_control_post(key_mgr, req, res, cors_origin)) return;
             json body;
             try {
                 body = req.body.empty() ? json::object() : json::parse(req.body);
             } catch (const std::exception& e) {
-                res.status = 400;
-                res.set_content(json({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}).dump(), "application/json");
+                pico_sec::send_sec_error(res, 400, e.what(), cors_origin);
                 return;
             }
             bool expected = false;
             if (!bench_busy.compare_exchange_strong(expected, true)) {
-                res.status = 409;
-                res.set_content(json({{"error", {{"message", "A benchmark is already running"}, {"type", "conflict"}}}}).dump(), "application/json");
+                pico_sec::send_sec_error(res, 409, "A benchmark is already running", cors_origin, "conflict");
                 return;
             }
 
@@ -1162,16 +1187,17 @@ int main(int argc, char** argv) {
                 for (const auto& x : body["sizes"]) {
                     if (x.is_number_integer()) {
                         int32_t sz = x.get<int32_t>();
-                        if (sz >= 128 && sz + 128 < eng.max_context()) sz_list.push_back(sz);
+                        if (sz >= 128 && sz <= eng.max_context()) sz_list.push_back(sz);
                     }
                 }
             }
             if (sz_list.empty()) {
-                for (int32_t sz : {1024, 4096, 16384, 32768, 65536, 131072, 260096}) {
-                    if (sz + 128 < eng.max_context()) sz_list.push_back(sz);
+                for (int32_t sz : {4096, 8192, 16384, 32768, 65536, 131072, 262144}) {
+                    if (sz <= eng.max_context()) sz_list.push_back(sz);
                 }
             }
 
+            pico_sec::add_security_headers(res, cors_origin);
             res.set_header("Cache-Control", "no-cache");
             res.set_header("X-Accel-Buffering", "no");
             res.set_chunked_content_provider("text/event-stream; charset=utf-8",
@@ -1188,6 +1214,7 @@ int main(int argc, char** argv) {
                     if (mode == "prefill") {
                         for (size_t i = 0; i < sz_list.size() && !g_stop.load(); ++i) {
                             const int32_t sz = sz_list[i];
+                            const int32_t eff_sz = std::max<int32_t>(128, std::min<int32_t>(sz, eng.max_context() - 256));
                             const std::string lbl = bench_fmt_size(sz);
                             const int base_pct = static_cast<int>((i * 100) / sz_list.size());
                             if (flush_c) {
@@ -1197,7 +1224,7 @@ int main(int argc, char** argv) {
                             }
                             if (!sse_ev("status", ojson{{"phase", "sizing"}, {"label", lbl}, {"index", (int)i}, {"total", (int)sz_list.size()}, {"progressPct", base_pct}}))
                                 return false;
-                            auto pids = build_calibrated_muse_ids(tok, sz, run_id + "-" + std::to_string(sz), "Reply with OK.", "low");
+                            auto pids = build_calibrated_muse_ids(tok, eff_sz, run_id + "-" + std::to_string(sz), "Reply with OK.", "low");
                             if (!sse_ev("status", ojson{{"phase", "running"}, {"label", lbl}, {"index", (int)i}, {"total", (int)sz_list.size()}, {"progressPct", base_pct}}))
                                 return false;
 
@@ -1335,47 +1362,48 @@ int main(int argc, char** argv) {
         });
 
         svr.Get("/api/hello", [&](const httplib::Request&, httplib::Response& res) {
-            add_cors(res);
-            res.set_content(json({{"status", "ok"}}).dump(), "application/json");
+            pico_sec::send_sec_json(res, 200, ojson{{"status", "ok"}}, cors_origin, true);
         });
 
         svr.Post("/api/event_logging/batch", [&](const httplib::Request&, httplib::Response& res) {
-            add_cors(res);
+            pico_sec::add_agent_cors_headers(res);
             res.status = 200;
         });
 
-        svr.Get("/v1/models", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
-            json j = {
-                {"object", "list"},
-                {"data", json::array({{
-                    {"id", alias},
-                    {"object", "model"},
-                    {"owned_by", "meta-models"},
-                    {"max_model_len", eng.max_context()}
-                }})}
-            };
-            res.set_content(j.dump(), "application/json");
-        });
-
-        svr.Get(R"(/v1/models/(.+))", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
-            std::string mid = req.matches[1].str();
-            if (mid != alias) {
-                res.status = 404;
-                res.set_content(json({{"error", {{"message", "Model not found: " + mid}, {"type", "invalid_request_error"}}}}).dump(), "application/json");
-                return;
-            }
-            json j = {
-                {"id", alias},
+        auto make_model_obj = [&](const std::string& id) {
+            return ojson{
+                {"id", id},
+                {"display_name", id},
+                {"description", "Muse-Glimmer-1.5-30B on NVIDIA DRIVE Thor (pico-thor, 262K ctx, tools, vision, reasoning)"},
                 {"object", "model"},
-                {"owned_by", "meta-models"},
-                {"max_model_len", eng.max_context()}
+                {"created", 1740000000},
+                {"owned_by", "pico-thor"},
+                {"max_model_len", eng.max_context()},
+                {"root", alias},
+                {"capabilities", ojson{
+                    {"vision", eng.has_vision()},
+                    {"tools", true},
+                    {"reasoning", true},
+                }},
             };
-            res.set_content(j.dump(), "application/json");
-        });
+        };
+
+        auto handle_models_list = [&](const httplib::Request& req, httplib::Response& res) {
+            if (!check_auth(req, res, false, true)) return;
+            pico_sec::send_sec_json(res, 200, ojson{
+                {"object", "list"},
+                {"data", ojson::array({make_model_obj(alias)})}
+            }, cors_origin, true);
+        };
+        auto handle_model_one = [&](const httplib::Request& req, httplib::Response& res) {
+            if (!check_auth(req, res, false, true)) return;
+            std::string mid = req.matches[1].str();
+            pico_sec::send_sec_json(res, 200, make_model_obj(mid.empty() ? alias : mid), cors_origin, true);
+        };
+        svr.Get("/v1/models", handle_models_list);
+        svr.Get("/models", handle_models_list);
+        svr.Get(R"(/v1/models/(.+))", handle_model_one);
+        svr.Get(R"(/models/(.+))", handle_model_one);
 
         auto count_request_tokens = [&](const json& body) -> int {
             json msgs = json::array();
@@ -1428,39 +1456,42 @@ int main(int argc, char** argv) {
             return (int)tok.encode(p, true).size();
         };
 
-        svr.Post("/v1/responses/input_tokens", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+        auto handle_resp_count = [&](const httplib::Request& req, httplib::Response& res) {
+            if (!check_auth(req, res, false, true)) return;
             metrics.record_token_count_request("/v1/responses/input_tokens");
             try {
                 json body = json::parse(req.body);
                 int n = count_request_tokens(body);
-                res.set_content(json({{"object", "response.input_tokens"}, {"input_tokens", n}}).dump(), "application/json");
+                pico_sec::send_sec_json(res, 200, ojson{{"object", "response.input_tokens"}, {"input_tokens", n}}, cors_origin, true);
             } catch (const std::exception& e) {
                 metrics.record_non_inference_error("/v1/responses/input_tokens", "invalid_json");
-                res.status = 400;
-                res.set_content(json({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}).dump(), "application/json");
+                pico_sec::send_sec_error(res, 400, e.what(), cors_origin, "invalid_request_error", "", true);
             }
-        });
+        };
+        svr.Post("/v1/responses/input_tokens", handle_resp_count);
+        svr.Post("/responses/input_tokens", handle_resp_count);
 
-        svr.Post("/v1/messages/count_tokens", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res, true)) return;
+        auto handle_anth_count = [&](const httplib::Request& req, httplib::Response& res) {
+            if (!check_auth(req, res, true, true)) return;
             metrics.record_token_count_request("/v1/messages/count_tokens");
             try {
                 json body = json::parse(req.body);
                 int n = count_request_tokens(body);
-                res.set_content(json({{"input_tokens", n}}).dump(), "application/json");
+                pico_sec::send_sec_json(res, 200, ojson{{"input_tokens", n}}, cors_origin, true);
             } catch (const std::exception& e) {
                 metrics.record_non_inference_error("/v1/messages/count_tokens", "invalid_json");
+                pico_sec::add_agent_cors_headers(res);
                 res.status = 400;
-                res.set_content(json({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}).dump(), "application/json");
+                res.set_content(json({{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}).dump(),
+                                "application/json; charset=utf-8");
             }
-        });
+        };
+        svr.Post("/v1/messages/count_tokens", handle_anth_count);
+        svr.Post("/messages/count_tokens", handle_anth_count);
 
-        svr.Post("/v1/completions", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+        auto handle_completions = [&](const httplib::Request& req, httplib::Response& res) {
+            pico_sec::add_agent_cors_headers(res);
+            if (!check_auth(req, res, false, true)) return;
             json body;
             ojson obody;
             try {
@@ -1469,18 +1500,37 @@ int main(int argc, char** argv) {
             } catch (const std::exception& e) {
                 metrics.record_non_inference_error("/v1/completions", "invalid_json");
                 res.status = 400;
-                res.set_content(json({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}).dump(), "application/json");
+                res.set_content(json({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}).dump(), "application/json; charset=utf-8");
                 return;
             }
             const bool stream = jget<bool>(body, "stream", false);
             const std::string mon_id = metrics.monitor_begin("/v1/completions", jget<std::string>(body, "model", alias), obody, stream);
-            std::string prompt_str;
-            if (body.contains("prompt")) {
-                if (body["prompt"].is_string()) prompt_str = body["prompt"].get<std::string>();
-                else if (body["prompt"].is_array() && !body["prompt"].empty() && body["prompt"][0].is_string())
-                    prompt_str = body["prompt"][0].get<std::string>();
+            std::vector<int32_t> prompt_ids;
+            if (body.contains("prompt") && body["prompt"].is_array() && !body["prompt"].empty() && body["prompt"][0].is_number_integer()) {
+                if (body["prompt"].size() > static_cast<size_t>(eng.max_context())) {
+                    metrics.record_non_inference_error("/v1/completions", "context_length_exceeded");
+                    ojson err_j = {{"error", {{"message", "context_length_exceeded"}, {"type", "invalid_request_error"}}}};
+                    metrics.monitor_set_json_response(mon_id, 400, err_j, "context_length_exceeded");
+                    metrics.monitor_finish(mon_id, 400, ojson::object(), ojson::object(), "context_length_exceeded");
+                    res.status = 400;
+                    res.set_content(err_j.dump(), "application/json; charset=utf-8");
+                    return;
+                }
+                prompt_ids.reserve(body["prompt"].size());
+                for (const auto& t : body["prompt"]) {
+                    if (!t.is_number_integer()) continue;
+                    int64_t tid = t.get<int64_t>();
+                    if (tid >= 0 && tid < muse::kVocab) prompt_ids.push_back(static_cast<int32_t>(tid));
+                }
+            } else {
+                std::string prompt_str;
+                if (body.contains("prompt")) {
+                    if (body["prompt"].is_string()) prompt_str = body["prompt"].get<std::string>();
+                    else if (body["prompt"].is_array() && !body["prompt"].empty() && body["prompt"][0].is_string())
+                        prompt_str = body["prompt"][0].get<std::string>();
+                }
+                prompt_ids = tok.encode(prompt_str, true);
             }
-            auto prompt_ids = tok.encode(prompt_str, true);
             if ((int)prompt_ids.size() >= eng.max_context()) {
                 metrics.record_non_inference_error("/v1/completions", "context_length_exceeded");
                 ojson err_j = {{"error", {{"message", "context_length_exceeded"}, {"type", "invalid_request_error"}}}};
@@ -1599,11 +1649,13 @@ int main(int argc, char** argv) {
                         return false;
                     });
             }
-        });
+        };
+        svr.Post("/v1/completions", handle_completions);
+        svr.Post("/completions", handle_completions);
 
-        svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res)) return;
+        auto handle_chat_completions = [&](const httplib::Request& req, httplib::Response& res) {
+            pico_sec::add_agent_cors_headers(res);
+            if (!check_auth(req, res, false, true)) return;
             json body;
             ojson obody;
             try {
@@ -1683,13 +1735,17 @@ int main(int argc, char** argv) {
             std::string mm_err;
             double vis_prep_sec = 0.0;
             if (!build_multimodal_prompt(body.value("messages", json::array()), tok, eff, tools, response_format,
-                                         eng.has_vision(), prompt_ids, req_images, mm_err, &vis_prep_sec)) {
-                metrics.record_non_inference_error("/v1/chat/completions", "invalid_image");
-                ojson err_j = {{"error", {{"message", mm_err}, {"type", "invalid_request_error"}}}};
-                metrics.monitor_set_json_response(mon_id, 400, err_j, mm_err);
-                metrics.monitor_finish(mon_id, 400, ojson::object(), ojson::object(), mm_err);
-                res.status = 400;
-                res.set_content(err_j.dump(), "application/json");
+                                         eng.has_vision(), prompt_ids, req_images, mm_err, &vis_prep_sec, false)) {
+                const bool overloaded = (mm_err.rfind("VISION_OVERLOADED:", 0) == 0);
+                const int code_st = overloaded ? 429 : 400;
+                const std::string clean_msg = overloaded ? pico_sec::trim_ascii(std::string_view(mm_err).substr(18)) : mm_err;
+                metrics.record_non_inference_error("/v1/chat/completions", overloaded ? "rate_limit_error" : "invalid_image");
+                ojson err_j = {{"error", {{"message", clean_msg}, {"type", overloaded ? "rate_limit_error" : "invalid_request_error"}}}};
+                metrics.monitor_set_json_response(mon_id, code_st, err_j, clean_msg);
+                metrics.monitor_finish(mon_id, code_st, ojson::object(), ojson::object(), clean_msg);
+                if (overloaded) res.set_header("Retry-After", "5");
+                res.status = code_st;
+                res.set_content(err_j.dump(), "application/json; charset=utf-8");
                 return;
             }
 
@@ -2059,12 +2115,14 @@ int main(int argc, char** argv) {
                         return false;
                     });
             }
-        });
+        };
+        svr.Post("/v1/chat/completions", handle_chat_completions);
+        svr.Post("/chat/completions", handle_chat_completions);
 
         // Native Anthropic Claude Code Messages API (/v1/messages)
-        svr.Post("/v1/messages", [&](const httplib::Request& req, httplib::Response& res) {
-            add_cors(res);
-            if (!check_auth(req, res, true)) return;
+        auto handle_messages = [&](const httplib::Request& req, httplib::Response& res) {
+            pico_sec::add_agent_cors_headers(res);
+            if (!check_auth(req, res, true, true)) return;
             json body;
             ojson obody;
             try {
@@ -2217,13 +2275,17 @@ int main(int argc, char** argv) {
             std::vector<muse::PreprocessedImage> req_images;
             std::string mm_err;
             double vis_prep_sec = 0.0;
-            if (!build_multimodal_prompt(msgs, tok, eff, tools, json::object(), eng.has_vision(), prompt_ids, req_images, mm_err, &vis_prep_sec)) {
-                metrics.record_non_inference_error("/v1/messages", "invalid_image");
-                ojson err_j = {{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", mm_err}}}};
-                metrics.monitor_set_json_response(mon_id, 400, err_j, mm_err);
-                metrics.monitor_finish(mon_id, 400, ojson::object(), ojson::object(), mm_err);
-                res.status = 400;
-                res.set_content(err_j.dump(), "application/json");
+            if (!build_multimodal_prompt(msgs, tok, eff, tools, json::object(), eng.has_vision(), prompt_ids, req_images, mm_err, &vis_prep_sec, false)) {
+                const bool overloaded = (mm_err.rfind("VISION_OVERLOADED:", 0) == 0);
+                const int code_st = overloaded ? 429 : 400;
+                const std::string clean_msg = overloaded ? pico_sec::trim_ascii(std::string_view(mm_err).substr(18)) : mm_err;
+                metrics.record_non_inference_error("/v1/messages", overloaded ? "rate_limit_error" : "invalid_image");
+                ojson err_j = {{"type", "error"}, {"error", {{"type", overloaded ? "rate_limit_error" : "invalid_request_error"}, {"message", clean_msg}}}};
+                metrics.monitor_set_json_response(mon_id, code_st, err_j, clean_msg);
+                metrics.monitor_finish(mon_id, code_st, ojson::object(), ojson::object(), clean_msg);
+                if (overloaded) res.set_header("Retry-After", "5");
+                res.status = code_st;
+                res.set_content(err_j.dump(), "application/json; charset=utf-8");
                 return;
             }
             if ((int)prompt_ids.size() >= eng.max_context()) {
@@ -2520,7 +2582,9 @@ int main(int argc, char** argv) {
                         return false;
                     });
             }
-        });
+        };
+        svr.Post("/v1/messages", handle_messages);
+        svr.Post("/messages", handle_messages);
 
         svr.listen(host, port);
         metrics.stop_sampler();

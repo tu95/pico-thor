@@ -2,6 +2,7 @@
 #include "kernels.cuh"
 #include "safetensors.hpp"
 #include "json.hpp"
+#include "http/security.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_SIMD
@@ -892,10 +893,10 @@ bool MuseVisionEncoder::decode_base64(const std::string& b64, std::vector<uint8_
     static const int8_t kDec[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,62,-1,63,
         52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
         -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
-        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,63,
         -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
         41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -908,7 +909,10 @@ bool MuseVisionEncoder::decode_base64(const std::string& b64, std::vector<uint8_
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
     };
     out.clear();
-    out.reserve((b64.size() * 3) / 4);
+    if ((b64.size() * 3) / 4 > pico_sec::kMaxImageEncodedBytes + 1024) {
+        return false;
+    }
+    out.reserve(std::min<size_t>((b64.size() * 3) / 4, pico_sec::kMaxImageEncodedBytes));
     uint32_t acc = 0;
     int bits = 0;
     for (unsigned char ch : b64) {
@@ -920,6 +924,7 @@ bool MuseVisionEncoder::decode_base64(const std::string& b64, std::vector<uint8_
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
+            if (out.size() >= pico_sec::kMaxImageEncodedBytes) return false;
             out.push_back((uint8_t)((acc >> bits) & 0xFFu));
         }
     }
@@ -929,14 +934,34 @@ bool MuseVisionEncoder::decode_base64(const std::string& b64, std::vector<uint8_
 bool MuseVisionEncoder::preprocess_image_bytes(const uint8_t* data, size_t len,
                                                PreprocessedImage& out, std::string& err,
                                                int max_image_tokens) {
-    if (!data || len == 0) {
-        err = "Empty image bytes";
+    if (!data || len == 0 || len > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        err = "Empty or oversized image buffer";
         return false;
     }
+    int hdr_w = 0, hdr_h = 0, hdr_ch = 0;
+    if (!stbi_info_from_memory(data, (int)len, &hdr_w, &hdr_h, &hdr_ch)) {
+        err = "Failed to parse image header (supported: PNG, JPEG, BMP, GIF, TGA)";
+        return false;
+    }
+    if (!pico_sec::validate_image_dimensions(hdr_w, hdr_h, err)) {
+        return false;
+    }
+    pico_sec::VisionPixelsInFlight::Lease pixel_lease(
+        static_cast<uint64_t>(hdr_w) * static_cast<uint64_t>(hdr_h));
+    if (!pixel_lease.acquired) {
+        err = "VISION_OVERLOADED: too many concurrent high-resolution vision decodes in flight";
+        return false;
+    }
+
     int w = 0, h = 0, ch = 0;
     unsigned char* rgb = stbi_load_from_memory(data, (int)len, &w, &h, &ch, 3);
     if (!rgb || w <= 0 || h <= 0) {
+        if (rgb) stbi_image_free(rgb);
         err = std::string("Failed to decode image: ") + (stbi_failure_reason() ? stbi_failure_reason() : "unknown");
+        return false;
+    }
+    if (!pico_sec::validate_image_dimensions(w, h, err)) {
+        stbi_image_free(rgb);
         return false;
     }
 
@@ -982,32 +1007,46 @@ bool MuseVisionEncoder::preprocess_image_bytes(const uint8_t* data, size_t len,
 
 bool MuseVisionEncoder::preprocess_image_url_or_path(const std::string& url_or_path,
                                                      PreprocessedImage& out, std::string& err,
-                                                     int max_image_tokens) {
+                                                     int max_image_tokens,
+                                                     bool allow_local_file) {
     if (url_or_path.rfind("data:", 0) == 0) {
         size_t comma = url_or_path.find(',');
         if (comma == std::string::npos) {
             err = "Malformed data URI (missing comma)";
             return false;
         }
+        std::string hdr = pico_sec::lower_ascii(std::string_view(url_or_path).substr(0, comma));
+        if (hdr.find(";base64") == std::string::npos) {
+            err = "Only base64 data: URIs are supported for images";
+            return false;
+        }
         std::vector<uint8_t> bytes;
         if (!decode_base64(url_or_path.substr(comma + 1), bytes)) {
-            err = "Invalid base64 image payload";
+            err = "Invalid or oversized base64 image payload";
             return false;
         }
         return preprocess_image_bytes(bytes.data(), bytes.size(), out, err, max_image_tokens);
     }
-    if (url_or_path.rfind("file://", 0) == 0 || (!url_or_path.empty() && url_or_path[0] == '/')) {
-        std::string path = (url_or_path.rfind("file://", 0) == 0) ? url_or_path.substr(7) : url_or_path;
-        std::ifstream f(path, std::ios::binary);
-        if (!f.good()) {
-            err = "Cannot open image file: " + path;
+    if (url_or_path.rfind("file://", 0) == 0 ||
+        (!url_or_path.empty() && (url_or_path[0] == '/' || url_or_path.rfind("./", 0) == 0 || url_or_path.rfind("../", 0) == 0))) {
+        const char* env_allow = std::getenv("PICO_ALLOW_LOCAL_IMAGE_PATHS");
+        const bool permitted = allow_local_file || (env_allow && std::strcmp(env_allow, "1") == 0);
+        if (!permitted) {
+            err = "Local filesystem image paths are disabled over HTTP; send data:image/...;base64,... instead";
             return false;
         }
-        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        return preprocess_image_bytes(bytes.data(), bytes.size(), out, err, max_image_tokens);
+        std::string path = (url_or_path.rfind("file://", 0) == 0) ? url_or_path.substr(7) : url_or_path;
+        std::string raw_bytes;
+        if (!pico_sec::read_regular_file_bounded(path, pico_sec::kMaxImageEncodedBytes, raw_bytes) ||
+            raw_bytes.empty()) {
+            err = "Local image file unreadable or exceeds 32 MiB limit";
+            return false;
+        }
+        return preprocess_image_bytes(reinterpret_cast<const uint8_t*>(raw_bytes.data()),
+                                      raw_bytes.size(), out, err, max_image_tokens);
     }
     if (url_or_path.rfind("http://", 0) == 0 || url_or_path.rfind("https://", 0) == 0) {
-        err = "Remote HTTP(S) image URLs are disabled on offline Thor; send data:image/...;base64,... instead";
+        err = "Remote HTTP(S) image URLs are disabled for SSRF protection; send data:image/...;base64,... instead";
         return false;
     }
     std::vector<uint8_t> bytes;

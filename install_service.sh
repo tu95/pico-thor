@@ -264,6 +264,15 @@ fi
 if [[ -n "${PICO_API_KEY:-}" ]]; then
     ENV_LINES+=("Environment=PICO_API_KEY=${PICO_API_KEY}")
 fi
+if [[ -n "${PICO_API_KEY_FILE:-}" ]]; then
+    ENV_LINES+=("Environment=PICO_API_KEY_FILE=${PICO_API_KEY_FILE}")
+fi
+if [[ -n "${PICO_CORS_ALLOW_ORIGIN:-}" ]]; then
+    ENV_LINES+=("Environment=PICO_CORS_ALLOW_ORIGIN=${PICO_CORS_ALLOW_ORIGIN}")
+fi
+if [[ -n "${PICO_PP_TOKEN:-}" ]]; then
+    ENV_LINES+=("Environment=PICO_PP_TOKEN=${PICO_PP_TOKEN}")
+fi
 if [[ -n "${PICO_EXTRA_PATH:-}" ]]; then
     ENV_LINES+=("Environment=PICO_EXTRA_PATH=${PICO_EXTRA_PATH}")
 fi

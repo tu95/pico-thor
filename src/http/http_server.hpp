@@ -18,6 +18,9 @@ struct HttpServerConfig {
     std::string alias = "qwen4-35b-a3b";
     std::string web_dir = "web";
     std::string api_key;
+    std::string api_key_file;
+    std::string cors_allow_origin;
+    int max_sse_clients = 12;
     int max_slots = 4;
     int max_context = 262144;
 };

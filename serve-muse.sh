@@ -54,7 +54,10 @@ MAX_SLOTS="${PICO_MAX_SLOTS:-4}"
 ALIAS="${PICO_ALIAS:-muse-glimmer-1.5-30b}"
 HOST="${PICO_HOST:-0.0.0.0}"
 PORT="${PICO_PORT:-8000}"
+WEB_DIR="${PICO_WEB_DIR:-$ROOT_DIR/web}"
 API_KEY="${PICO_API_KEY:-}"
+API_KEY_FILE="${PICO_API_KEY_FILE:-}"
+CORS_ORIGIN="${PICO_CORS_ALLOW_ORIGIN:-}"
 EXTRA_ARGS="${PICO_EXTRA_ARGS:-}"
 
 OPT_ARGS=()
@@ -70,8 +73,14 @@ fi
 if [[ -n "$API_KEY" ]]; then
     OPT_ARGS+=(--api-key "$API_KEY")
 fi
+if [[ -n "$API_KEY_FILE" ]]; then
+    OPT_ARGS+=(--api-key-file "$API_KEY_FILE")
+fi
+if [[ -n "$CORS_ORIGIN" ]]; then
+    OPT_ARGS+=(--cors-origin "$CORS_ORIGIN")
+fi
 
-# Single native C++20 binary: Muse-Glimmer-1.5-30B-NVFP4 / Coder393 + DFlash-2 + 50L Vision + Pairwise-DDTree/SAM + 4x262K / 1M BF16 KV + HTTP/SSE API (zero Python)
+# Single native C++20 binary: Muse-Glimmer-1.5-30B-NVFP4 / Coder393 + DFlash-2 + 50L Vision + Pairwise-DDTree/SAM + 4x262K / 1M BF16 KV + HTTP/SSE API + Web UI (zero Python)
 exec "$ROOT_DIR/build/pico-muse" \
     --model "$MODEL_DIR" \
     ${OPT_ARGS[@]+"${OPT_ARGS[@]}"} \
@@ -82,4 +91,5 @@ exec "$ROOT_DIR/build/pico-muse" \
     --host "$HOST" \
     --port "$PORT" \
     --alias "$ALIAS" \
+    --web-dir "$WEB_DIR" \
     $EXTRA_ARGS

@@ -1,4 +1,5 @@
 #include "vision_prep.hpp"
+#include "security.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_FAILURE_STRINGS
@@ -568,7 +569,11 @@ ImageSourceSpec extract_image_source(const ojson& spec) {
 }
 
 std::vector<uint8_t> fetch_http_url(const std::string& url) {
-    // Parse http://host[:port]/path (https requires OpenSSL; if unavailable, explain clearly)
+    if (!pico_sec::remote_image_urls_enabled()) {
+        throw VisionInputError(
+            "remote http(s):// image URLs are disabled by default for SSRF protection; "
+            "pass base64 data: URLs or set PICO_ALLOW_REMOTE_IMAGE_URLS=1");
+    }
     if (url.rfind("https://", 0) == 0) {
         throw VisionInputError("https:// remote image URLs require base64 data URI in offline pure-C++ mode");
     }
@@ -578,23 +583,76 @@ std::vector<uint8_t> fetch_http_url(const std::string& url) {
     size_t slash = url.find('/', 7);
     std::string host_port = (slash == std::string::npos) ? url.substr(7) : url.substr(7, slash - 7);
     std::string path = (slash == std::string::npos) ? "/" : url.substr(slash);
+    if (host_port.empty() || host_port.find('@') != std::string::npos ||
+        host_port.find('?') != std::string::npos || host_port.find('#') != std::string::npos) {
+        throw VisionInputError("invalid remote image URL authority");
+    }
 
-    httplib::Client cli("http://" + host_port);
+    std::string host = host_port;
+    int port = 80;
+    if (!host_port.empty() && host_port.front() == '[') {
+        auto rb = host_port.find(']');
+        if (rb == std::string::npos) throw VisionInputError("malformed IPv6 host in image URL");
+        host = host_port.substr(1, rb - 1);
+        if (rb + 1 < host_port.size()) {
+            if (host_port[rb + 1] != ':') throw VisionInputError("malformed port in image URL");
+            long p = std::strtol(host_port.substr(rb + 2).c_str(), nullptr, 10);
+            if (p < 1 || p > 65535) throw VisionInputError("invalid port in image URL");
+            port = static_cast<int>(p);
+        }
+    } else {
+        auto colon = host_port.rfind(':');
+        if (colon != std::string::npos) {
+            host = host_port.substr(0, colon);
+            std::string pstr = host_port.substr(colon + 1);
+            if (pstr.empty() || pstr.size() > 5) throw VisionInputError("invalid port in image URL");
+            for (char c : pstr) {
+                if (!std::isdigit(static_cast<unsigned char>(c))) {
+                    throw VisionInputError("invalid port in image URL");
+                }
+            }
+            long p = std::strtol(pstr.c_str(), nullptr, 10);
+            if (p < 1 || p > 65535) throw VisionInputError("invalid port in image URL");
+            port = static_cast<int>(p);
+        }
+    }
+
+    std::string pinned_ip, dns_err;
+    if (!pico_sec::resolve_public_unicast_host(host, port, pinned_ip, dns_err)) {
+        throw VisionInputError(dns_err);
+    }
+
+    httplib::Client cli("http://" + pinned_ip + ":" + std::to_string(port));
     int to = http_timeout_sec();
     cli.set_connection_timeout(to, 0);
     cli.set_read_timeout(to, 0);
-    cli.set_follow_location(true);
-    auto res = cli.Get(path);
-    if (!res) {
+    cli.set_follow_location(false);
+
+    const size_t max_bytes = max_download_bytes();
+    std::vector<uint8_t> out;
+    bool too_large = false;
+    httplib::Headers hdrs = {{"Host", host_port}};
+    auto res = cli.Get(path, hdrs,
+                       [&](const httplib::Response& r) -> bool {
+                           return r.status >= 200 && r.status < 300;
+                       },
+                       [&](const char* chunk, size_t n) -> bool {
+                           if (out.size() + n > max_bytes) {
+                               too_large = true;
+                               return false;
+                           }
+                           out.insert(out.end(),
+                                      reinterpret_cast<const uint8_t*>(chunk),
+                                      reinterpret_cast<const uint8_t*>(chunk) + n);
+                           return true;
+                       });
+    if (too_large) {
+        throw VisionInputError("remote image exceeds max allowed download size");
+    }
+    if (!res || res->status < 200 || res->status >= 300 || out.empty()) {
         throw VisionInputError("failed to fetch remote image URL");
     }
-    if (res->status < 200 || res->status >= 300) {
-        throw VisionInputError("remote image URL returned HTTP " + std::to_string(res->status));
-    }
-    if (res->body.empty() || res->body.size() > max_download_bytes()) {
-        throw VisionInputError("remote image size invalid or exceeds max limit");
-    }
-    return std::vector<uint8_t>(res->body.begin(), res->body.end());
+    return out;
 }
 
 std::vector<uint8_t> load_raw_bytes(const ImageSourceSpec& src) {
@@ -619,18 +677,13 @@ std::vector<uint8_t> load_raw_bytes(const ImageSourceSpec& src) {
     if (src.kind == "file") {
         const char* allow = std::getenv("PICO_ALLOW_LOCAL_IMAGE_PATHS");
         if (!allow || std::strcmp(allow, "1") != 0) {
-            throw VisionInputError("local file:// image paths are disabled (set PICO_ALLOW_LOCAL_IMAGE_PATHS=1 to enable)");
+            throw VisionInputError("local file:// image paths are disabled");
         }
-        std::ifstream f(src.value, std::ios::binary | std::ios::ate);
-        if (!f) throw VisionInputError("local image file not found: " + src.value);
-        auto sz = static_cast<size_t>(f.tellg());
-        if (sz == 0 || sz > max_download_bytes()) {
-            throw VisionInputError("local image file size invalid");
+        std::string bytes;
+        if (!pico_sec::read_regular_file_bounded(src.value, max_download_bytes(), bytes) || bytes.empty()) {
+            throw VisionInputError("local image file unreadable or exceeds size limit");
         }
-        f.seekg(0, std::ios::beg);
-        std::vector<uint8_t> buf(sz);
-        f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
-        return buf;
+        return std::vector<uint8_t>(bytes.begin(), bytes.end());
     }
     throw VisionInputError("unknown image source kind: " + src.kind);
 }
@@ -675,11 +728,29 @@ ProcessedImage preprocess_image_bytes(const uint8_t* data, size_t len,
     if (!data || len == 0 || len > static_cast<size_t>(std::numeric_limits<int>::max())) {
         throw VisionInputError("invalid image buffer");
     }
+    int hdr_w = 0, hdr_h = 0, hdr_comp = 0;
+    if (!stbi_info_from_memory(data, static_cast<int>(len), &hdr_w, &hdr_h, &hdr_comp)) {
+        throw VisionInputError("failed to parse image header (supported: PNG, JPEG, BMP, GIF, TGA)");
+    }
+    std::string dim_err;
+    if (!pico_sec::validate_image_dimensions(hdr_w, hdr_h, dim_err)) {
+        throw VisionInputError(dim_err);
+    }
+    pico_sec::VisionPixelsInFlight::Lease pixel_lease(
+        static_cast<uint64_t>(hdr_w) * static_cast<uint64_t>(hdr_h));
+    if (!pixel_lease.acquired) {
+        throw VisionOverloadedError("too many concurrent high-resolution vision decodes in flight");
+    }
+
     int w = 0, h = 0, comp = 0;
     unsigned char* rgba = stbi_load_from_memory(data, static_cast<int>(len), &w, &h, &comp, 4);
     if (!rgba || w <= 0 || h <= 0) {
         if (rgba) stbi_image_free(rgba);
         throw VisionInputError("failed to decode image bytes (supported: PNG, JPEG, BMP, GIF, TGA)");
+    }
+    if (!pico_sec::validate_image_dimensions(w, h, dim_err)) {
+        stbi_image_free(rgba);
+        throw VisionInputError(dim_err);
     }
 
     // Composite alpha onto white (255, 255, 255) matching vision_preprocess.py
@@ -764,6 +835,10 @@ int32_t estimate_image_tokens(const ojson& spec, int max_pixels) {
     int w = 0, h = 0, comp = 0;
     if (!stbi_info_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &comp) || w <= 0 || h <= 0) {
         throw VisionInputError("failed to read image header");
+    }
+    std::string dim_err;
+    if (!pico_sec::validate_image_dimensions(w, h, dim_err)) {
+        throw VisionInputError(dim_err);
     }
     int orient = read_jpeg_exif_orientation(raw.data(), raw.size());
     if (orient >= 5 && orient <= 8) std::swap(w, h);

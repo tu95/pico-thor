@@ -13,7 +13,6 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
-#include <linux/errqueue.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -21,7 +20,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifndef PICO_PP_WIRE_CONFIG_ONLY
+#ifdef __linux__
+#include <linux/errqueue.h>
+#endif
 #include <cuda_runtime.h>
+#endif
 
 #ifdef __ARM_NEON
 #include <arm_neon.h>
@@ -54,6 +58,7 @@ struct PpConfig {
     std::string peer_host;                  // Stage 2 target Stage 1 hostname or IPv4 address
     int         peer_port     = 39655;      // Stage 2 target Stage 1 TCP port
     std::string allow_peer;                 // Optional Stage 1 allowed peer IPv4 whitelist (empty = allow any connecting peer)
+    std::string auth_token;                 // Optional Stage 1/2 shared secret token (PICO_PP_TOKEN / --pp-token)
     int         chunk_unit    = 3072;       // Prefill chunk unit tokens (3072 = 4 x 768 full HC4 tiles)
     int         rolling_depth = 8;          // Prefill rolling pipeline window depth (2..12)
     int         mixed_chunk   = 1024;       // Mixed prefill+decode chunk tokens (128..2048)
@@ -109,6 +114,9 @@ inline PpConfig& mutable_pp_config() {
         }
         if (const char* e = std::getenv("PICO_PP_ALLOW_PEER")) {
             if (*e) c.allow_peer = e;
+        }
+        if (const char* e = std::getenv("PICO_PP_TOKEN")) {
+            if (*e) c.auth_token = e;
         }
         if (const char* e = std::getenv("PICO_PP_CHUNK")) {
             int v = std::atoi(e);

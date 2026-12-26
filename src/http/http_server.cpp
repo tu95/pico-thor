@@ -1,5 +1,6 @@
 // Unified Single-Port (:8000) HTTP/SSE Web Console, Benchmark Runner & Multi-Protocol Agent Gateway.
 #include "http_server.hpp"
+#include "security.hpp"
 #include "vision_prep.hpp"
 
 #include "../../third_party/httplib.h"
@@ -302,34 +303,6 @@ bool truncate_at_stop(std::string& text, const std::vector<std::string>& stops, 
     return false;
 }
 
-std::string mime_type_for(const std::string& path) {
-    auto dot = path.rfind('.');
-    if (dot == std::string::npos) return "application/octet-stream";
-    std::string ext = path.substr(dot);
-    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (ext == ".html") return "text/html; charset=utf-8";
-    if (ext == ".js")   return "application/javascript; charset=utf-8";
-    if (ext == ".css")  return "text/css; charset=utf-8";
-    if (ext == ".svg")  return "image/svg+xml";
-    if (ext == ".png")  return "image/png";
-    if (ext == ".ico")  return "image/x-icon";
-    if (ext == ".woff2") return "font/woff2";
-    if (ext == ".txt")  return "text/plain; charset=utf-8";
-    if (ext == ".json") return "application/json; charset=utf-8";
-    return "application/octet-stream";
-}
-
-bool read_file_bytes(const std::filesystem::path& p, std::string& out) {
-    std::ifstream f(p, std::ios::binary | std::ios::ate);
-    if (!f) return false;
-    auto sz = f.tellg();
-    if (sz < 0) return false;
-    out.resize(static_cast<size_t>(sz));
-    f.seekg(0, std::ios::beg);
-    if (sz > 0) f.read(out.data(), sz);
-    return true;
-}
-
 ojson build_timings_json(const GenEndStats& st) {
     const int32_t computed = std::max(0, st.prompt_tokens - st.cached_tokens);
     const double pf_tps = (st.prefill_ms > 0.0) ? (computed / (st.prefill_ms / 1000.0)) : 0.0;
@@ -355,22 +328,16 @@ std::string json_dump_safe(const ojson& j) {
 }
 
 void add_cors_headers(httplib::Response& res) {
-    res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS");
-    res.set_header("Access-Control-Allow-Headers",
-                   "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, "
-                   "anthropic-workspace-id, anthropic-dangerous-direct-browser-access, "
-                   "x-claude-code-session-id, x-claude-code-agent-id, x-claude-code-parent-agent-id, "
-                   "x-claude-code-request-class, x-claude-code-agent-type, x-claude-code-compaction, "
-                   "x-claude-code-context-compacted, x-claude-code-prev-tool-durations, "
-                   "x-claude-code-prompt-id, Accept");
+    pico_sec::add_agent_cors_headers(res);
 }
 
 void set_error_retry_headers(httplib::Response& res, int status) {
     if (status == 429 || status == 500 || status == 502 || status == 503 || status == 504) {
         res.set_header("x-should-retry", "true");
         if (status == 429 || status == 503) {
-            res.set_header("retry-after", "2");
+            if (!res.has_header("Retry-After") && !res.has_header("retry-after")) {
+                res.set_header("Retry-After", status == 429 ? "5" : "2");
+            }
         }
     } else if (status >= 400 && status < 500) {
         res.set_header("x-should-retry", "false");
@@ -379,6 +346,7 @@ void set_error_retry_headers(httplib::Response& res, int status) {
 
 void send_json(httplib::Response& res, int status, const ojson& obj) {
     add_cors_headers(res);
+    res.set_header("Cache-Control", "no-store");
     res.status = status;
     res.set_content(json_dump_safe(obj), "application/json; charset=utf-8");
 }
@@ -454,10 +422,13 @@ struct PicoHttpServer::Impl {
     std::thread srv_thread;
     std::filesystem::path web_root;
     std::atomic<bool> bench_busy_{false};
+    std::atomic<int> active_sse_{0};
+    pico_sec::ApiKeyManager key_mgr_;
 
     void setup_routes(PicoHttpServer& self);
     bool check_auth(const PicoHttpServer& self, const httplib::Request& req,
-                    httplib::Response& res, bool anthropic_format) const;
+                    httplib::Response& res, bool anthropic_format,
+                    bool agent_route = true) const;
 
     struct RenderedPrompt {
         std::vector<int32_t> prompt_ids;
@@ -489,30 +460,18 @@ struct PicoHttpServer::Impl {
 // Auth & Prompt Rendering Helpers
 // ============================================================================
 bool PicoHttpServer::Impl::check_auth(const PicoHttpServer& self, const httplib::Request& req,
-                                      httplib::Response& res, bool anthropic_format) const {
-    if (self.cfg_.api_key.empty()) return true;
-    std::string supplied;
-    if (req.has_header("Authorization")) {
-        std::string auth = req.get_header_value("Authorization");
-        if (auth.rfind("Bearer ", 0) == 0 || auth.rfind("bearer ", 0) == 0) {
-            supplied = unicode_strip(auth.substr(7));
-        }
-    }
-    if (supplied.empty() && req.has_header("x-api-key")) {
-        supplied = unicode_strip(req.get_header_value("x-api-key"));
-    }
-    if (supplied == self.cfg_.api_key) return true;
-    if (anthropic_format) {
-        send_anthropic_error(res, 401, "invalid x-api-key or Authorization header", "authentication_error");
-    } else {
-        send_openai_error(res, 401, "Invalid API key", "authentication_error", "invalid_api_key");
-    }
-    return false;
+                                      httplib::Response& res, bool anthropic_format,
+                                      bool agent_route) const {
+    return pico_sec::check_auth(key_mgr_, req, res, self.cfg_.cors_allow_origin,
+                                anthropic_format, agent_route);
 }
 
 PicoHttpServer::Impl::RenderedPrompt PicoHttpServer::Impl::render_chat_prompt(
     PicoHttpServer& self, const ojson& messages, const ojson& tools, const ojson& body) {
     auto [norm_msgs, image_specs] = normalize_multimodal_messages(messages);
+    if (image_specs.size() > static_cast<size_t>(pico_sec::kMaxImagesPerRequest)) {
+        throw VisionInputError("too many images in request (max 64)");
+    }
 
     ChatEncodeOptions opts;
     opts.add_generation_prompt = true;
@@ -556,6 +515,9 @@ PicoHttpServer::Impl::RenderedPrompt PicoHttpServer::Impl::render_chat_prompt(
 int32_t PicoHttpServer::Impl::count_chat_tokens(
     PicoHttpServer& self, const ojson& messages, const ojson& tools, const ojson& body) {
     auto [norm_msgs, image_specs] = normalize_multimodal_messages(messages);
+    if (image_specs.size() > static_cast<size_t>(pico_sec::kMaxImagesPerRequest)) {
+        throw VisionInputError("too many images in request (max 64)");
+    }
 
     ChatEncodeOptions opts;
     opts.add_generation_prompt = true;
@@ -728,6 +690,12 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
         tracker->record_error("context_length_exceeded");
         self.metrics_.monitor_finish(mon_id, 400, {}, {}, e.what());
         send_openai_error(res, 400, e.what(), "invalid_request_error", "context_length_exceeded");
+        return;
+    } catch (const VisionOverloadedError& e) {
+        tracker->record_error("rate_limit_error");
+        self.metrics_.monitor_finish(mon_id, 429, {}, {}, e.what());
+        res.set_header("Retry-After", "5");
+        send_openai_error(res, 429, e.what(), "rate_limit_error", "vision_busy");
         return;
     } catch (const VisionInputError& e) {
         tracker->record_error("invalid_image");
@@ -1130,7 +1098,17 @@ void PicoHttpServer::Impl::handle_openai_completions(PicoHttpServer& self, const
             prompt_ids = self.tok_.tokenize_segment(prompt_text, true);
         } else if (p.is_array() && !p.empty()) {
             if (p[0].is_number_integer()) {
-                for (const auto& id : p) prompt_ids.push_back(static_cast<int32_t>(id.get<int64_t>()));
+                if (p.size() > static_cast<size_t>(self.cfg_.max_context)) {
+                    throw std::length_error("prompt token array exceeds max_context limit");
+                }
+                const int32_t vsz = self.tok_.vocab_size();
+                prompt_ids.reserve(p.size());
+                for (const auto& id : p) {
+                    if (!id.is_number_integer()) throw std::invalid_argument("prompt token IDs must be integers");
+                    int64_t tid = id.get<int64_t>();
+                    if (tid < 0 || tid >= vsz) throw std::invalid_argument("prompt token ID out of vocab range");
+                    prompt_ids.push_back(static_cast<int32_t>(tid));
+                }
                 if (echo) prompt_text = self.tok_.decode(prompt_ids);
             } else if (p[0].is_string()) {
                 prompt_text = p[0].get<std::string>();
@@ -1368,6 +1346,12 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
         tracker->record_error("context_length_exceeded");
         self.metrics_.monitor_finish(mon_id, 400, {}, {}, e.what());
         send_anthropic_error(res, 400, e.what());
+        return;
+    } catch (const VisionOverloadedError& e) {
+        tracker->record_error("rate_limit_error");
+        self.metrics_.monitor_finish(mon_id, 429, {}, {}, e.what());
+        res.set_header("Retry-After", "5");
+        send_anthropic_error(res, 429, e.what(), "rate_limit_error");
         return;
     } catch (const VisionInputError& e) {
         tracker->record_error("invalid_image");
@@ -1848,6 +1832,12 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
         tracker->record_error("context_length_exceeded");
         self.metrics_.monitor_finish(mon_id, 400, {}, {}, e.what());
         send_openai_error(res, 400, e.what(), "invalid_request_error", "context_length_exceeded");
+        return;
+    } catch (const VisionOverloadedError& e) {
+        tracker->record_error("rate_limit_error");
+        self.metrics_.monitor_finish(mon_id, 429, {}, {}, e.what());
+        res.set_header("Retry-After", "5");
+        send_openai_error(res, 429, e.what(), "rate_limit_error", "vision_busy");
         return;
     } catch (const VisionInputError& e) {
         tracker->record_error("invalid_image");
@@ -2331,20 +2321,22 @@ bool bench_sse_event(httplib::DataSink& sink, const char* ev_name, const ojson& 
 
 void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib::Request& req,
                                             httplib::Response& res) {
-    if (!check_auth(self, req, res, false)) return;
+    if (!pico_sec::check_control_post(key_mgr_, req, res, self.cfg_.cors_allow_origin)) return;
 
     ojson body;
     try {
         body = req.body.empty() ? ojson::object() : ojson::parse(req.body);
         if (!body.is_object()) throw std::invalid_argument("request body must be a JSON object");
     } catch (const std::exception& e) {
-        send_openai_error(res, 400, std::string("Invalid JSON: ") + e.what());
+        pico_sec::send_sec_error(res, 400, std::string("Invalid JSON: ") + e.what(),
+                                 self.cfg_.cors_allow_origin);
         return;
     }
 
     const std::string mode = opt_str(body, "mode", "decode");
     if (mode != "decode" && mode != "prefill" && mode != "pi") {
-        send_openai_error(res, 400, "mode must be 'decode', 'prefill', or 'pi'");
+        pico_sec::send_sec_error(res, 400, "mode must be 'decode', 'prefill', or 'pi'",
+                                 self.cfg_.cors_allow_origin);
         return;
     }
 
@@ -2389,7 +2381,8 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
         std::sort(spec.concurrency.begin(), spec.concurrency.end());
         spec.concurrency.erase(std::unique(spec.concurrency.begin(), spec.concurrency.end()), spec.concurrency.end());
         if (spec.concurrency.empty()) {
-            send_openai_error(res, 400, "concurrency array must contain at least one level (1..16)");
+            pico_sec::send_sec_error(res, 400, "concurrency array must contain at least one level (1..16)",
+                                     self.cfg_.cors_allow_origin);
             return;
         }
         spec.prompt_type = opt_str(body, "prompt_type", "code");
@@ -2427,7 +2420,8 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
         std::sort(spec.sizes.begin(), spec.sizes.end());
         spec.sizes.erase(std::unique(spec.sizes.begin(), spec.sizes.end()), spec.sizes.end());
         if (spec.sizes.empty()) {
-            send_openai_error(res, 400, "sizes array must contain at least one valid context size");
+            pico_sec::send_sec_error(res, 400, "sizes array must contain at least one valid context size",
+                                     self.cfg_.cors_allow_origin);
             return;
         }
     } else {
@@ -2460,19 +2454,21 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
             }
         }
         if (spec.pi_sessions.empty()) {
-            send_openai_error(res, 400, "sessions array must contain 1..16 valid session entries");
+            pico_sec::send_sec_error(res, 400, "sessions array must contain 1..16 valid session entries",
+                                     self.cfg_.cors_allow_origin);
             return;
         }
     }
 
     bool expected = false;
     if (!bench_busy_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        send_openai_error(res, 409, "A benchmark is already running", "conflict_error", "bench_busy");
+        pico_sec::send_sec_error(res, 409, "Another benchmark run is already active",
+                                 self.cfg_.cors_allow_origin, "conflict_error", "bench_busy");
         return;
     }
     auto lease = std::make_shared<BenchLease>(bench_busy_);
 
-    add_cors_headers(res);
+    pico_sec::add_security_headers(res, self.cfg_.cors_allow_origin);
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-Accel-Buffering", "no");
 
@@ -2508,7 +2504,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
 
             auto build_calibrated_ids = [&](int32_t target_tokens, const std::string& nonce_tag,
                                             const std::string& tail_instruction, bool thinking) -> std::vector<int32_t> {
-                const int32_t eff_target = std::min(target_tokens, std::max<int32_t>(256, max_ctx - 128));
+                const int32_t eff_target = std::min(target_tokens, std::max<int32_t>(256, max_ctx - 256));
                 const std::string head = "[bench-" + nonce_tag + "] ";
                 const int32_t overhead = static_cast<int32_t>(encode_chat(head + "\n" + tail_instruction, thinking).size());
                 const int32_t need = std::max<int32_t>(1, eff_target - overhead);
@@ -3565,7 +3561,7 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
 // Route Registration
 // ============================================================================
 void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
-    svr.set_payload_max_length(128ULL * 1024 * 1024);
+    svr.set_payload_max_length(pico_sec::configured_max_body_bytes());
     svr.set_read_timeout(60, 0);
     svr.set_write_timeout(600, 0);
     svr.set_keep_alive_max_count(100);
@@ -3574,51 +3570,55 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
         return new httplib::ThreadPool(static_cast<size_t>(threads));
     };
 
-    // Global CORS preflight
-    svr.Options(R"(.*)", [](const httplib::Request&, httplib::Response& res) {
-        add_cors_headers(res);
+    const int eff_max_sse = std::clamp(self.cfg_.max_sse_clients > 0
+                                           ? self.cfg_.max_sse_clients
+                                           : pico_sec::configured_max_sse_clients(),
+                                       2, 128);
+
+    // Scoped CORS preflight: agent SDK routes allow cross-origin; WebUI/admin/transcripts stay same-origin.
+    svr.Options(R"(.*)", [&self](const httplib::Request& req, httplib::Response& res) {
+        if (pico_sec::is_agent_cors_route(req.path)) {
+            pico_sec::add_agent_cors_headers(res);
+        } else {
+            pico_sec::add_security_headers(res, self.cfg_.cors_allow_origin);
+        }
         res.status = 204;
     });
 
-    // ---- Static Basalt Web UI ----
-    auto serve_static = [](const std::filesystem::path& p, httplib::Response& res) {
-        std::string bytes;
-        if (!read_file_bytes(p, bytes)) {
-            res.status = 404;
-            res.set_content("Not found", "text/plain");
-            return;
+    // ---- Confinement-Hardened Static WebUI ----
+    svr.Get("/", [this, &self](const httplib::Request&, httplib::Response& res) {
+        pico_sec::serve_static_asset_safe(web_root, "index.html", res, self.cfg_.cors_allow_origin);
+    });
+    svr.Get("/favicon.ico", [this, &self](const httplib::Request&, httplib::Response& res) {
+        std::error_code ec;
+        if (!web_root.empty() && std::filesystem::exists(web_root / "favicon-32.png", ec)) {
+            pico_sec::serve_static_asset_safe(web_root, "favicon-32.png", res, self.cfg_.cors_allow_origin);
+        } else {
+            pico_sec::serve_static_asset_safe(web_root, "favicon.svg", res, self.cfg_.cors_allow_origin);
         }
-        add_cors_headers(res);
-        res.set_header("Cache-Control", p.extension() == ".woff2" ? "public, max-age=86400" : "no-cache");
-        res.set_content(std::move(bytes), mime_type_for(p.string()));
-    };
-
-    svr.Get("/", [this, serve_static](const httplib::Request&, httplib::Response& res) {
-        serve_static(web_root / "index.html", res);
     });
-    svr.Get("/api-monitor", [this, serve_static](const httplib::Request&, httplib::Response& res) {
-        serve_static(web_root / "monitor.html", res);
+    svr.Get("/api-monitor", [this, &self](const httplib::Request&, httplib::Response& res) {
+        pico_sec::serve_static_asset_safe(web_root, "monitor.html", res, self.cfg_.cors_allow_origin);
     });
-    svr.Get("/monitor", [this, serve_static](const httplib::Request&, httplib::Response& res) {
-        serve_static(web_root / "monitor.html", res);
+    svr.Get("/monitor", [this, &self](const httplib::Request&, httplib::Response& res) {
+        pico_sec::serve_static_asset_safe(web_root, "monitor.html", res, self.cfg_.cors_allow_origin);
     });
-    svr.Get(R"(/web/([A-Za-z0-9._-]+))", [this, serve_static](const httplib::Request& req, httplib::Response& res) {
-        std::string fname = req.matches[1].str();
-        if (fname.find("..") != std::string::npos) { res.status = 400; return; }
-        serve_static(web_root / fname, res);
+    svr.Get(R"(/web/(.+))", [this, &self](const httplib::Request& req, httplib::Response& res) {
+        pico_sec::serve_static_asset_safe(web_root, std::filesystem::path(req.matches[1].str()),
+                                          res, self.cfg_.cors_allow_origin);
     });
-    svr.Get(R"(/fonts/([A-Za-z0-9._-]+))", [this, serve_static](const httplib::Request& req, httplib::Response& res) {
-        std::string fname = req.matches[1].str();
-        if (fname.find("..") != std::string::npos) { res.status = 400; return; }
-        serve_static(web_root / "fonts" / fname, res);
+    svr.Get(R"(/fonts/(.+))", [this, &self](const httplib::Request& req, httplib::Response& res) {
+        pico_sec::serve_static_asset_safe(web_root, std::filesystem::path("fonts") / req.matches[1].str(),
+                                          res, self.cfg_.cors_allow_origin);
     });
 
-    // ---- Health & SGLang / Basalt Status & Ops ----
-    auto handle_health = [&self](const httplib::Request&, httplib::Response& res) {
+    // ---- Health & SGLang / Sparking-Parity Status & Ops ----
+    auto handle_health = [this, &self](const httplib::Request&, httplib::Response& res) {
         bool ok = self.runner_.is_alive();
         auto info = self.runner_.info();
-        send_json(res, ok ? 200 : 503, ojson{
+        pico_sec::send_sec_json(res, ok ? 200 : 503, ojson{
             {"status", ok ? "ok" : "unavailable"},
+            {"engine", "pico-thor"},
             {"version", info.version},
             {"model", self.cfg_.alias},
             {"pp_stage", info.pp_stage},
@@ -3626,14 +3626,14 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
             {"subspace_rank", info.subspace_rank},
             {"subspace_layers", info.subspace_layers},
             {"subspace_alpha", info.subspace_alpha},
-            {"api_key", !self.cfg_.api_key.empty()},
-        });
+            {"api_key", key_mgr_.enabled()},
+        }, self.cfg_.cors_allow_origin);
     };
     svr.Get("/health", handle_health);
     svr.Get("/api/health", handle_health);
 
     svr.Get("/health_generate", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+        if (!check_auth(self, req, res, false, true)) return;
         GenRequest gr;
         gr.req_id = "hg_" + random_hex(8);
         gr.api = "internal";
@@ -3656,12 +3656,12 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     });
 
     svr.Get("/get_model_info", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+        if (!check_auth(self, req, res, false, true)) return;
         auto info = self.runner_.info();
         send_json(res, 200, ojson{
-            {"model_path", info.model_dir},
-            {"tokenizer_path", info.model_dir},
-            {"served_model_name", info.alias},
+            {"model_path", self.cfg_.alias},
+            {"tokenizer_path", self.cfg_.alias},
+            {"served_model_name", self.cfg_.alias},
             {"is_generation", true},
             {"is_multimodal", info.enable_vision},
             {"max_context_length", info.max_context},
@@ -3680,13 +3680,13 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     });
 
     svr.Get("/get_server_info", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+        if (!check_auth(self, req, res, false, false)) return;
         auto info = self.runner_.info();
         auto tel = self.runner_.telemetry();
-        send_json(res, 200, ojson{
+        pico_sec::send_sec_json(res, 200, ojson{
             {"version", info.version},
-            {"model_path", info.model_dir},
-            {"served_model_name", info.alias},
+            {"model_path", self.cfg_.alias},
+            {"served_model_name", self.cfg_.alias},
             {"host", self.cfg_.host},
             {"port", self.cfg_.port},
             {"max_slots", info.max_slots},
@@ -3716,11 +3716,11 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
             {"default_effort_budget_high", default_effort_budget_high()},
             {"default_effort_budget_xhigh", default_effort_budget_xhigh()},
             {"default_think_loop_guard", default_think_loop_guard()},
-        });
+        }, self.cfg_.cors_allow_origin);
     });
 
     svr.Post("/tokenize", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+        if (!check_auth(self, req, res, false, true)) return;
         try {
             ojson body = ojson::parse(req.body);
             std::vector<int32_t> ids;
@@ -3738,22 +3738,34 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
                 {"count", static_cast<int>(ids.size())},
                 {"max_model_len", self.cfg_.max_context},
             });
+        } catch (const VisionOverloadedError& e) {
+            res.set_header("Retry-After", "5");
+            send_openai_error(res, 429, e.what(), "rate_limit_error", "vision_busy");
         } catch (const std::exception& e) {
             send_openai_error(res, 400, e.what());
         }
     });
 
     svr.Post("/detokenize", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+        if (!check_auth(self, req, res, false, true)) return;
         try {
             ojson body = ojson::parse(req.body);
             const ojson* arr = nullptr;
             if (body.contains("tokens") && body["tokens"].is_array()) arr = &body["tokens"];
             else if (body.contains("token_ids") && body["token_ids"].is_array()) arr = &body["token_ids"];
             if (!arr) throw std::invalid_argument("missing tokens array");
+            if (arr->size() > static_cast<size_t>(self.cfg_.max_context)) {
+                throw std::invalid_argument("tokens array exceeds max_context limit");
+            }
+            const int32_t vsz = self.tok_.vocab_size();
             std::vector<int32_t> ids;
             ids.reserve(arr->size());
-            for (const auto& x : *arr) ids.push_back(static_cast<int32_t>(x.get<int64_t>()));
+            for (const auto& x : *arr) {
+                if (!x.is_number_integer()) throw std::invalid_argument("token IDs must be integers");
+                int64_t tid = x.get<int64_t>();
+                if (tid < 0 || tid >= vsz) throw std::invalid_argument("token ID out of vocab range");
+                ids.push_back(static_cast<int32_t>(tid));
+            }
             bool skip_sp = opt_bool(body, "skip_special_tokens", false);
             send_json(res, 200, ojson{{"text", self.tok_.decode(ids, skip_sp)}});
         } catch (const std::exception& e) {
@@ -3762,15 +3774,16 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     });
 
     svr.Post("/flush_cache", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+        if (!pico_sec::check_flush_cache_post(key_mgr_, req, res, self.cfg_.cors_allow_origin)) return;
         self.runner_.flush_cache();
         self.metrics_.log("srv", "info", "Prefix cache flushed via /flush_cache");
-        send_json(res, 200, ojson{{"status", "ok"}, {"flushed", true}});
+        pico_sec::send_sec_json(res, 200, ojson{{"status", "ok"}, {"flushed", true}},
+                                self.cfg_.cors_allow_origin);
     });
 
     // ---- Metrics (Prometheus text default; Basalt JSON when Accept: application/json or ?format=json) ----
-    auto handle_metrics = [&self](const httplib::Request& req, httplib::Response& res) {
-        add_cors_headers(res);
+    auto handle_metrics = [this, &self](const httplib::Request& req, httplib::Response& res) {
+        if (!check_auth(self, req, res, false, false)) return;
         bool want_json = (req.has_param("format") && req.get_param_value("format") == "json");
         if (!want_json && req.has_header("Accept")) {
             std::string acc = req.get_header_value("Accept");
@@ -3780,41 +3793,55 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
             }
         }
         if (want_json) {
-            send_json(res, 200, self.metrics_.build_basalt_state(self.runner_.telemetry()));
+            pico_sec::send_sec_json(res, 200, self.metrics_.build_basalt_state(self.runner_.telemetry()),
+                                    self.cfg_.cors_allow_origin);
             return;
         }
-        res.set_header("Cache-Control", "no-cache");
+        pico_sec::add_security_headers(res, self.cfg_.cors_allow_origin);
+        res.set_header("Cache-Control", "no-store");
         res.status = 200;
         res.set_content(self.metrics_.render_prometheus(self.runner_.is_alive()), kPromContentType);
     };
     svr.Get("/metrics", handle_metrics);
 
-    // ---- Basalt Web UI State / Slots / Logs / Monitor / Pricing ----
+    // ---- Web UI State / Slots / Logs / Monitor / Pricing / Admin ----
     auto handle_status = [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
-        send_json(res, 200, self.metrics_.build_basalt_state(self.runner_.telemetry()));
+        if (!check_auth(self, req, res, false, false)) return;
+        pico_sec::send_sec_json(res, 200, self.metrics_.build_basalt_state(self.runner_.telemetry()),
+                                self.cfg_.cors_allow_origin);
     };
     svr.Get("/status", handle_status);
     svr.Get("/v1/status", handle_status);
+    svr.Get("/api/state", handle_status);
 
     svr.Get("/slots", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
-        send_json(res, 200, self.metrics_.build_slots_json(self.runner_.telemetry()));
+        if (!check_auth(self, req, res, false, false)) return;
+        pico_sec::send_sec_json(res, 200, self.metrics_.build_slots_json(self.runner_.telemetry()),
+                                self.cfg_.cors_allow_origin);
     });
 
     svr.Get("/api/extra/version", [&self](const httplib::Request&, httplib::Response& res) {
         auto info = self.runner_.info();
-        send_json(res, 200, ojson{{"version", info.version}, {"commit", info.commit}, {"engine", "pico-thor"}});
+        pico_sec::send_sec_json(res, 200,
+                                ojson{{"version", info.version}, {"commit", info.commit}, {"engine", "pico-thor"}},
+                                self.cfg_.cors_allow_origin);
     });
 
-    svr.Get("/api/state/stream", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
-        add_cors_headers(res);
+    svr.Get("/api/state/stream", [this, &self, eff_max_sse](const httplib::Request& req, httplib::Response& res) {
+        if (!check_auth(self, req, res, false, false)) return;
+        auto lease = std::make_shared<pico_sec::SseLease>(active_sse_, eff_max_sse);
+        if (!lease->acquired) {
+            res.set_header("Retry-After", "2");
+            pico_sec::send_sec_error(res, 429, "Too many concurrent SSE streams",
+                                     self.cfg_.cors_allow_origin, "rate_limit_error", "sse_limit");
+            return;
+        }
+        pico_sec::add_security_headers(res, self.cfg_.cors_allow_origin);
         res.set_header("Cache-Control", "no-cache");
         res.set_header("X-Accel-Buffering", "no");
         res.set_chunked_content_provider(
             "text/event-stream; charset=utf-8",
-            [&self](size_t, httplib::DataSink& sink) -> bool {
+            [&self, lease](size_t, httplib::DataSink& sink) -> bool {
                 uint64_t seq = 0;
                 while (!self.stopping_.load(std::memory_order_acquire)) {
                     ojson st = self.metrics_.build_basalt_state(self.runner_.telemetry());
@@ -3828,24 +3855,36 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     });
 
     svr.Get("/api/logs", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+        if (!check_auth(self, req, res, false, false)) return;
         int64_t after = 0;
-        if (req.has_param("after")) after = std::strtoll(req.get_param_value("after").c_str(), nullptr, 10);
-        std::string inst = req.has_param("instance") ? req.get_param_value("instance") : "";
-        send_json(res, 200, self.metrics_.logs_snapshot(after, inst));
+        if (req.has_param("after")) {
+            after = std::max<int64_t>(0, std::strtoll(req.get_param_value("after").c_str(), nullptr, 10));
+        }
+        std::string inst = req.has_param("instance") ? req.get_param_value("instance").substr(0, 64) : "";
+        pico_sec::send_sec_json(res, 200, self.metrics_.logs_snapshot(after, inst),
+                                self.cfg_.cors_allow_origin);
     });
 
-    svr.Get("/api/logs/stream", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+    svr.Get("/api/logs/stream", [this, &self, eff_max_sse](const httplib::Request& req, httplib::Response& res) {
+        if (!check_auth(self, req, res, false, false)) return;
+        auto lease = std::make_shared<pico_sec::SseLease>(active_sse_, eff_max_sse);
+        if (!lease->acquired) {
+            res.set_header("Retry-After", "2");
+            pico_sec::send_sec_error(res, 429, "Too many concurrent SSE streams",
+                                     self.cfg_.cors_allow_origin, "rate_limit_error", "sse_limit");
+            return;
+        }
         int64_t after = 0;
-        if (req.has_param("after")) after = std::strtoll(req.get_param_value("after").c_str(), nullptr, 10);
-        std::string inst = req.has_param("instance") ? req.get_param_value("instance") : "";
-        add_cors_headers(res);
+        if (req.has_param("after")) {
+            after = std::max<int64_t>(0, std::strtoll(req.get_param_value("after").c_str(), nullptr, 10));
+        }
+        std::string inst = req.has_param("instance") ? req.get_param_value("instance").substr(0, 64) : "";
+        pico_sec::add_security_headers(res, self.cfg_.cors_allow_origin);
         res.set_header("Cache-Control", "no-cache");
         res.set_header("X-Accel-Buffering", "no");
         res.set_chunked_content_provider(
             "text/event-stream; charset=utf-8",
-            [&self, after, inst](size_t, httplib::DataSink& sink) mutable -> bool {
+            [&self, lease, after, inst](size_t, httplib::DataSink& sink) mutable -> bool {
                 ojson init = self.metrics_.logs_snapshot(after, inst);
                 if (!sse_write(sink, "data: " + json_dump_safe(init) + "\n\n")) return false;
                 after = init["next"].get<int64_t>();
@@ -3866,50 +3905,111 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     });
 
     svr.Get("/api/monitor", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
-        std::string id = req.has_param("id") ? req.get_param_value("id") : "";
+        if (!check_auth(self, req, res, false, false)) return;
+        std::string id = req.has_param("id") ? req.get_param_value("id").substr(0, 64) : "";
         ojson snap = self.metrics_.monitor_snapshot(id);
         if (!id.empty() && snap.is_null()) {
-            send_openai_error(res, 404, "Request record not found", "not_found");
+            pico_sec::send_sec_error(res, 404, "Request record not found",
+                                     self.cfg_.cors_allow_origin, "not_found");
             return;
         }
-        send_json(res, 200, snap);
+        pico_sec::send_sec_json(res, 200, snap, self.cfg_.cors_allow_origin);
     });
 
     svr.Post("/api/monitor/clear", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+        if (!pico_sec::check_control_post(key_mgr_, req, res, self.cfg_.cors_allow_origin)) return;
         int remaining = self.metrics_.monitor_clear();
-        send_json(res, 200, ojson{{"cleared", true}, {"remaining", remaining}});
+        pico_sec::send_sec_json(res, 200, ojson{{"cleared", true}, {"remaining", remaining}},
+                                self.cfg_.cors_allow_origin);
     });
 
     svr.Post("/api/pricing", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+        if (!pico_sec::check_control_post(key_mgr_, req, res, self.cfg_.cors_allow_origin)) return;
         try {
             ojson body = ojson::parse(req.body);
-            double pin = opt_float(body, "cost_input_per_million", 0.0f);
-            double pout = opt_float(body, "cost_output_per_million", 0.0f);
+            if (!body.is_object()) throw std::invalid_argument("body must be a JSON object");
+            auto read_num = [&](const char* k, double def) -> double {
+                auto it = body.find(k);
+                if (it == body.end() || it->is_null()) return def;
+                if (!it->is_number()) throw std::invalid_argument(std::string("field must be numeric: ") + k);
+                double v = it->get<double>();
+                if (!std::isfinite(v) || v < 0.0 || v > 1e6) {
+                    throw std::invalid_argument(std::string("field out of range [0, 1e6]: ") + k);
+                }
+                return v;
+            };
+            double pin = read_num("cost_input_per_million", 0.0);
+            double pout = read_num("cost_output_per_million", 0.0);
             std::optional<double> cw, ch;
-            if (body.contains("cost_cache_write_per_million") && body["cost_cache_write_per_million"].is_number()) {
-                cw = body["cost_cache_write_per_million"].get<double>();
+            if (body.contains("cost_cache_write_per_million") && !body["cost_cache_write_per_million"].is_null()) {
+                cw = read_num("cost_cache_write_per_million", pin);
             }
-            if (body.contains("cost_cache_hit_per_million") && body["cost_cache_hit_per_million"].is_number()) {
-                ch = body["cost_cache_hit_per_million"].get<double>();
+            if (body.contains("cost_cache_hit_per_million") && !body["cost_cache_hit_per_million"].is_null()) {
+                ch = read_num("cost_cache_hit_per_million", pin);
             }
             self.metrics_.set_pricing(pin, pout, cw, ch);
-            send_json(res, 200, ojson{{"ok", true}});
+            pico_sec::send_sec_json(res, 200, ojson{{"ok", true}}, self.cfg_.cors_allow_origin);
         } catch (const std::exception& e) {
-            send_openai_error(res, 400, e.what());
+            pico_sec::send_sec_error(res, 400, e.what(), self.cfg_.cors_allow_origin);
         }
     });
 
     svr.Post("/api/totals-reset", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+        if (!pico_sec::check_control_post(key_mgr_, req, res, self.cfg_.cors_allow_origin)) return;
         self.metrics_.reset_totals();
-        send_json(res, 200, ojson{{"ok", true}});
+        pico_sec::send_sec_json(res, 200, ojson{{"ok", true}}, self.cfg_.cors_allow_origin);
     });
 
     svr.Post("/api/bench", [this, &self](const httplib::Request& req, httplib::Response& res) {
         handle_api_bench(self, req, res);
+    });
+
+    // ---- Live Zero-Restart API Endpoint & Password Management (Sparking Parity) ----
+    svr.Get("/api/admin/api-info", [this, &self](const httplib::Request& req, httplib::Response& res) {
+        if (!pico_sec::check_admin_req(key_mgr_, req, res, self.cfg_.cors_allow_origin, false)) return;
+        auto info = self.runner_.info();
+        const std::string cur_key = key_mgr_.current_key();
+        pico_sec::send_sec_json(res, 200, ojson{
+            {"engine", "pico-thor"},
+            {"version", info.version},
+            {"model", self.cfg_.alias},
+            {"api_key", cur_key},
+            {"api_key_enabled", !cur_key.empty()},
+            {"editable", key_mgr_.editable()},
+            {"pd_policy", ojson{{"supported", false}, {"editable", false}}},
+            {"protocols", ojson::array({"openai_chat", "openai_completions", "openai_responses",
+                                        "anthropic_messages", "sglang_ops"})},
+        }, self.cfg_.cors_allow_origin);
+    });
+
+    svr.Post("/api/admin/api-key", [this, &self](const httplib::Request& req, httplib::Response& res) {
+        if (!pico_sec::check_admin_req(key_mgr_, req, res, self.cfg_.cors_allow_origin, true)) return;
+        try {
+            ojson body = ojson::parse(req.body);
+            if (!body.is_object()) throw std::invalid_argument("body must be a JSON object");
+            std::string next_key;
+            if (body.value("action", "") == "rotate") {
+                next_key = "sk-pico-" + pico_sec::sec_random_hex(32);
+            } else if (body.contains("api_key") && body["api_key"].is_string()) {
+                next_key = pico_sec::trim_ascii(body["api_key"].get<std::string>());
+            } else {
+                throw std::invalid_argument("provide {\"api_key\":\"...\"} or {\"action\":\"rotate\"}");
+            }
+            std::string err;
+            if (!key_mgr_.update_live_and_persist(next_key, err)) {
+                pico_sec::send_sec_error(res, 400, err, self.cfg_.cors_allow_origin);
+                return;
+            }
+            self.metrics_.set_api_key_enabled(!next_key.empty());
+            self.metrics_.log("srv", "info", "API key updated atomically and hot-reloaded live");
+            pico_sec::send_sec_json(res, 200, ojson{
+                {"ok", true},
+                {"api_key", next_key},
+                {"api_key_enabled", true},
+            }, self.cfg_.cors_allow_origin);
+        } catch (const std::exception& e) {
+            pico_sec::send_sec_error(res, 400, e.what(), self.cfg_.cors_allow_origin);
+        }
     });
 
     // ---- Claude Code Connection-Warming & Telemetry Probes ----
@@ -3933,7 +4033,7 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
             {"created", 1740000000},
             {"owned_by", "pico-thor"},
             {"max_model_len", info.max_context},
-            {"root", info.model_dir},
+            {"root", self.cfg_.alias},
             {"capabilities", ojson{
                 {"vision", info.enable_vision},
                 {"tools", true},
@@ -3942,29 +4042,36 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
         };
     };
 
-    svr.Get("/v1/models", [this, &self, make_model_obj](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+    auto handle_models_list = [this, &self, make_model_obj](const httplib::Request& req, httplib::Response& res) {
+        if (!check_auth(self, req, res, false, true)) return;
         send_json(res, 200, ojson{
             {"object", "list"},
             {"data", ojson::array({make_model_obj(self.cfg_.alias)})},
         });
-    });
-
-    svr.Get(R"(/v1/models/(.+))", [this, &self, make_model_obj](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+    };
+    auto handle_model_one = [this, &self, make_model_obj](const httplib::Request& req, httplib::Response& res) {
+        if (!check_auth(self, req, res, false, true)) return;
         std::string id = req.matches[1].str();
         send_json(res, 200, make_model_obj(id.empty() ? self.cfg_.alias : id));
-    });
+    };
+    svr.Get("/v1/models", handle_models_list);
+    svr.Get("/models", handle_models_list);
+    svr.Get(R"(/v1/models/(.+))", handle_model_one);
+    svr.Get(R"(/models/(.+))", handle_model_one);
 
     // ---- Token Counting Endpoints ----
-    svr.Post("/v1/messages/count_tokens", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, true)) return;
+    auto handle_anth_count = [this, &self](const httplib::Request& req, httplib::Response& res) {
+        if (!check_auth(self, req, res, true, true)) return;
         try {
             ojson body = ojson::parse(req.body);
             auto [msgs, tools] = anthropic_to_openai_messages(body);
             int32_t n = count_chat_tokens(self, msgs, tools, body);
             self.metrics_.record_token_count_request("/v1/messages/count_tokens");
             send_json(res, 200, ojson{{"input_tokens", n}});
+        } catch (const VisionOverloadedError& e) {
+            self.metrics_.record_non_inference_error("/v1/messages/count_tokens", "rate_limit_error");
+            res.set_header("Retry-After", "5");
+            send_anthropic_error(res, 429, e.what(), "rate_limit_error");
         } catch (const VisionInputError& e) {
             self.metrics_.record_non_inference_error("/v1/messages/count_tokens", "invalid_image");
             send_anthropic_error(res, 400, e.what());
@@ -3972,16 +4079,22 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
             self.metrics_.record_non_inference_error("/v1/messages/count_tokens", "invalid_json");
             send_anthropic_error(res, 400, e.what());
         }
-    });
+    };
+    svr.Post("/v1/messages/count_tokens", handle_anth_count);
+    svr.Post("/messages/count_tokens", handle_anth_count);
 
-    svr.Post("/v1/responses/input_tokens", [this, &self](const httplib::Request& req, httplib::Response& res) {
-        if (!check_auth(self, req, res, false)) return;
+    auto handle_resp_count = [this, &self](const httplib::Request& req, httplib::Response& res) {
+        if (!check_auth(self, req, res, false, true)) return;
         try {
             ojson body = ojson::parse(req.body);
             auto [msgs, tools] = responses_input_to_openai_messages(body);
             int32_t n = count_chat_tokens(self, msgs, tools, body);
             self.metrics_.record_token_count_request("/v1/responses/input_tokens");
             send_json(res, 200, ojson{{"object", "response.input_tokens"}, {"input_tokens", n}});
+        } catch (const VisionOverloadedError& e) {
+            self.metrics_.record_non_inference_error("/v1/responses/input_tokens", "rate_limit_error");
+            res.set_header("Retry-After", "5");
+            send_openai_error(res, 429, e.what(), "rate_limit_error", "vision_busy");
         } catch (const VisionInputError& e) {
             self.metrics_.record_non_inference_error("/v1/responses/input_tokens", "invalid_image");
             send_openai_error(res, 400, e.what(), "invalid_request_error", "invalid_image");
@@ -3989,21 +4102,31 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
             self.metrics_.record_non_inference_error("/v1/responses/input_tokens", "invalid_json");
             send_openai_error(res, 400, e.what());
         }
-    });
+    };
+    svr.Post("/v1/responses/input_tokens", handle_resp_count);
+    svr.Post("/responses/input_tokens", handle_resp_count);
 
-    // ---- Inference Endpoints ----
-    svr.Post("/v1/chat/completions", [this, &self](const httplib::Request& req, httplib::Response& res) {
+    // ---- Inference Endpoints (both /v1/* and rootless SDK aliases) ----
+    auto on_chat = [this, &self](const httplib::Request& req, httplib::Response& res) {
         handle_openai_chat(self, req, res);
-    });
-    svr.Post("/v1/completions", [this, &self](const httplib::Request& req, httplib::Response& res) {
+    };
+    auto on_cmpl = [this, &self](const httplib::Request& req, httplib::Response& res) {
         handle_openai_completions(self, req, res);
-    });
-    svr.Post("/v1/messages", [this, &self](const httplib::Request& req, httplib::Response& res) {
+    };
+    auto on_anth = [this, &self](const httplib::Request& req, httplib::Response& res) {
         handle_anthropic_messages(self, req, res);
-    });
-    svr.Post("/v1/responses", [this, &self](const httplib::Request& req, httplib::Response& res) {
+    };
+    auto on_resp = [this, &self](const httplib::Request& req, httplib::Response& res) {
         handle_openai_responses(self, req, res);
-    });
+    };
+    svr.Post("/v1/chat/completions", on_chat);
+    svr.Post("/chat/completions", on_chat);
+    svr.Post("/v1/completions", on_cmpl);
+    svr.Post("/completions", on_cmpl);
+    svr.Post("/v1/messages", on_anth);
+    svr.Post("/messages", on_anth);
+    svr.Post("/v1/responses", on_resp);
+    svr.Post("/responses", on_resp);
 }
 
 // ============================================================================
@@ -4012,8 +4135,10 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
 PicoHttpServer::PicoHttpServer(EngineRunner& runner, HttpServerConfig cfg)
     : runner_(runner),
       cfg_(std::move(cfg)),
-      metrics_(runner.info(), !cfg_.api_key.empty()),
+      metrics_(runner.info(), !cfg_.api_key.empty() || !cfg_.api_key_file.empty()),
       impl_(std::make_unique<Impl>()) {
+    impl_->key_mgr_.configure(cfg_.api_key, cfg_.api_key_file);
+    metrics_.set_api_key_enabled(impl_->key_mgr_.enabled());
     tok_.load(cfg_.model_dir);
     tok_class_tbl_.init(tok_.vocab_size());
     for (int32_t tid = 0; tid < tok_.vocab_size(); ++tid) {
@@ -4022,11 +4147,16 @@ PicoHttpServer::PicoHttpServer(EngineRunner& runner, HttpServerConfig cfg)
     runner_.set_token_class_table(&tok_class_tbl_);
 
     // Resolve web_dir: try explicit path, then ./web, then binary-adjacent ../web
+    std::error_code ec;
     std::filesystem::path wd(cfg_.web_dir);
-    if (!std::filesystem::exists(wd / "index.html") && std::filesystem::exists("web/index.html")) {
+    if (!std::filesystem::exists(wd / "index.html", ec) && std::filesystem::exists("web/index.html", ec)) {
         wd = "web";
     }
-    impl_->web_root = wd;
+    if (std::filesystem::exists(wd / "index.html", ec)) {
+        impl_->web_root = std::filesystem::weakly_canonical(wd, ec);
+    } else {
+        impl_->web_root = wd;
+    }
     impl_->setup_routes(*this);
 }
 
@@ -4040,7 +4170,7 @@ int PicoHttpServer::run() {
                  "Serving '" + cfg_.alias + "' on http://" + cfg_.host + ":" + std::to_string(cfg_.port) +
                  " (pure C++20 in-process, max_slots=" + std::to_string(cfg_.max_slots) +
                  ", max_context=" + std::to_string(cfg_.max_context) +
-                 ", web_dir=" + impl_->web_root.string() + ")");
+                 ", auth=" + (impl_->key_mgr_.enabled() ? "enabled" : "open") + ")");
     bool ok = impl_->svr.listen(cfg_.host, cfg_.port);
     metrics_.stop_sampler();
     return ok ? 0 : 1;

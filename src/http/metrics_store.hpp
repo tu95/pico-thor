@@ -153,7 +153,8 @@ public:
     void set_live_phase(const std::string& phase);
 
     const EngineInfo& info() const { return info_; }
-    bool api_key_enabled() const { return api_key_enabled_; }
+    bool api_key_enabled() const { return api_key_enabled_.load(std::memory_order_relaxed); }
+    void set_api_key_enabled(bool en) { api_key_enabled_.store(en, std::memory_order_relaxed); }
 
 private:
     friend class RequestTracker;
@@ -226,7 +227,7 @@ private:
     static std::pair<std::string, bool> truncate_monitor(const std::string& s);
 
     EngineInfo info_;
-    bool api_key_enabled_ = false;
+    std::atomic<bool> api_key_enabled_{false};
     bool vllm_compat_ = true;
     std::string instance_id_;
     std::chrono::steady_clock::time_point start_mono_;

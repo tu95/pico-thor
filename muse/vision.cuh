@@ -94,7 +94,8 @@ public:
                                        int max_image_tokens = kVisMaxImageTokens);
     static bool preprocess_image_url_or_path(const std::string& url_or_path,
                                              PreprocessedImage& out, std::string& err,
-                                             int max_image_tokens = kVisMaxImageTokens);
+                                             int max_image_tokens = kVisMaxImageTokens,
+                                             bool allow_local_file = false);
     static bool decode_base64(const std::string& b64, std::vector<uint8_t>& out);
 
     // Encode a batch of preprocessed images into contiguous [total_merged, 6656] BF16 on GPU.

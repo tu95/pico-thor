@@ -22,7 +22,7 @@ const shortCpu = s => String(s || "").replace(/\((R|TM)\)/gi, "").replace(/\s+\d
 
 const storeGet = k => { try { return sessionStorage.getItem(k); } catch (_) { return null; } };
 const storeSet = (k, v) => { try { sessionStorage.setItem(k, v); } catch (_) { /* private mode */ } };
-let apiKey = storeGet("basalt.key") || "";
+let apiKey = storeGet("pico-thor.key") || "";
 let M = null;          // the last combined state snapshot
 
 /* ---- fields the page draws once the server sends them. Each is read only through ahead(); until it arrives, its panel is
@@ -63,7 +63,7 @@ function sbChart(a, lo, hi, accent, limit) {
   const segs = lines(a, v => clamp(100 - (v - lo) / (hi - lo) * 100, 1, 99));
   return `<div class="sb-ch"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1">`
     + `<stop offset="0" stop-color="rgba(${tint},.16)"/><stop offset="1" stop-color="rgba(${tint},.02)"/></linearGradient></defs>${baseLine}`
-    + (limit ? `<line x1="0" y1="1" x2="100" y2="1" stroke="var(--basalt-500)" stroke-width="1" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>` : "")
+    + (limit ? `<line x1="0" y1="1" x2="100" y2="1" stroke="var(--surface-500)" stroke-width="1" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>` : "")
     + segs.map(p => area(p, `url(#${id})`) + poly(p, `stroke="${accent ? "var(--accent)" : "var(--fg-2)"}" stroke-width="1.5"`)).join("")
     + `</svg></div>`;
 }
@@ -113,10 +113,34 @@ function hoverChart(el, a) {
 }
 
 /* ---- top bar ---- */
-function setState(s, label) { $("#state").dataset.s = s; text($("#state"), label); }
+function setState(s, label) {
+  const norm = (!s || s === BTI18N.t('ui.idleLowercase')) ? "idle" : s;
+  $("#state").dataset.s = norm;
+  text($("#state"), label);
+  const sp = $("#state").closest(".sp");
+  if (sp) {
+    sp.hidden = false;
+    sp.dataset.s = norm;
+  }
+}
 
 /* ---- session figures ---- */
-const big = n => !num(n) ? "-" : n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : kt(n);
+// Token counts use B/M where they are most useful.  Keep small values exact so
+// a 29-token uncached read does not get rounded away as 0.00M.
+const tok = n => {
+  if (!num(n)) return "-";
+  const a = Math.abs(n);
+  if (a >= 1e9) return `${(n / 1e9).toFixed(a >= 10e9 ? 1 : 2)}B`;
+  if (a >= 1e5) return `${(n / 1e6).toFixed(a >= 1e8 ? 1 : 2)}M`;
+  return fmt(n);
+};
+const tokenParts = n => {
+  if (!n || !num(n.prompt)) return {prompt: 0, reused: 0, read: 0, hit: null};
+  const prompt = Math.max(0, n.prompt);
+  const reused = clamp(num(n.reused) ? n.reused : 0, 0, prompt);
+  return {prompt, reused, read: prompt - reused, hit: prompt > 0 ? reused / prompt * 100 : null};
+};
+const big = tok;
 const dur = ms => !num(ms) || ms <= 0 ? "-" : ms < 60000 ? BTI18N.t('ui.seconds', { n: Math.round(ms / 1000) }) : ms < 3600000 ? BTI18N.t('ui.minutes', { n: Math.round(ms / 60000) }) : BTI18N.t('ui.hours', { n: (ms / 3600000).toFixed(1) });
 const uptime = () => M && M.totals && num(M.totals.since) ? dur(Date.now() - M.totals.since * 1000) : "-";
 // the state word, annotated by the phase: exactly one running request (with several, one request's phase would stand for all)
@@ -133,15 +157,41 @@ const cached = (conv, live) => !["unloaded", "asleep", "loading"].includes(live.
 const usd = v => !num(v) || v === 0 ? "$0" : v < 0.01 ? `$${v.toFixed(4)}` : v < 1 ? `$${v.toFixed(3)}` : v < 100 ? `$${v.toFixed(2)}` : `$${fmt(v, 2)}`;
 function drawTotals(t) {
   const n = t && num(t.requests) ? t : null;
+  const parts = tokenParts(n);
+  const written = n ? Math.max(0, n.written || 0) : 0;
+  const totalTokens = parts.prompt + written;
+  const hitRateStr = n && parts.hit != null ? `${parts.hit.toFixed(1)}%` : "-";
+  const processed = parts.read + written;
   const cost = n && num(n.cost_usd) && n.cost_usd > 0 ? `<b>${usd(n.cost_usd)}</b> · ` : "";
-  html($("#totals"), n ? `${cost}<b>${esc(BTI18N.t('totals.line', { requests: fmt(n.requests), prompt: big(n.prompt), output: big(n.written) }))}</b>` : "");
-  const tip = n ? BTI18N.t('totals.tip', { since: new Date((n.since || 0) * 1000).toLocaleDateString(BTI18N.tag), prompt: fmt(n.prompt), reused: fmt(n.reused), reading: dur(n.prompt_ms), generating: dur(n.decode_ms) }) : "";
+  html($("#totals"), n ? `${cost}<span>${esc(BTI18N.t('totals.pricingAndTotals'))}</span>` : "");
+  const tip = n ? BTI18N.t('totals.tip', { since: new Date((n.since || 0) * 1000).toLocaleDateString(BTI18N.tag), prompt: tok(parts.prompt), read: tok(parts.read), reused: tok(parts.reused), hit: hitRateStr, reading: dur(n.prompt_ms), generating: dur(n.decode_ms) }) : "";
   const ci = n ? (n.cost_input_per_million || 0) : 0;
   const cachePrices = n && ((n.cost_cache_write_per_million != null && n.cost_cache_write_per_million !== ci) || (n.cost_cache_hit_per_million != null && n.cost_cache_hit_per_million !== ci));
   const pricing = n && (ci || n.cost_output_per_million) ? BTI18N.t(cachePrices ? 'totals.pricingCache' : 'totals.pricingBase', { input: ci, output: n.cost_output_per_million, write: n.cost_cache_write_per_million ?? ci, hit: n.cost_cache_hit_per_million ?? ci }) : "";
-  $("#totals").title = (tip + (pricing ? `\n${pricing}` : "")) || BTI18N.t('totals.pricingAndTotals');
+  const fullTip = (tip + (pricing ? `\n${pricing}` : "")) || BTI18N.t('totals.pricingAndTotals');
+  $("#totals").title = fullTip;
   lastTotals = t;
   $("#totals").onclick = () => openPricing();
+
+  const kpiEl = $("#hero-kpis");
+  if (kpiEl) {
+    const cards = [
+      [BTI18N.t('kpi.totalTokens'), n ? tok(totalTokens) : "-", "primary", n ? `${BTI18N.t('totals.line', { processed: tok(processed), reused: tok(parts.reused), output: tok(written), prompt: tok(parts.prompt) })}` : ""],
+      [BTI18N.t('kpi.cacheHitRate'), hitRateStr, "hit", n ? `${BTI18N.t('requests.reusedFromCache')}: ${tok(parts.reused)} / ${tok(parts.prompt)}` : ""],
+      [BTI18N.t('kpi.outputTokens'), n ? tok(written) : "-", "", ""],
+      [BTI18N.t('kpi.inputTokens'), n ? tok(parts.prompt) : "-", "", ""],
+    ];
+    html(kpiEl, cards.map(([lbl, val, cls, subTip]) =>
+      `<button type="button" class="hk-card${cls ? ` ${cls}` : ""}" title="${esc(subTip || fullTip)}">` +
+        `<span class="hk-lbl">${esc(lbl)}</span>` +
+        `<b class="hk-val">${esc(val)}</b>` +
+      `</button>`
+    ).join(""));
+    if (!kpiEl._bound) {
+      kpiEl._bound = true;
+      kpiEl.addEventListener("click", () => openPricing());
+    }
+  }
 }
 
 /* ---- the heat scale: 0..400 tok/s and up; only the colour of the live decode and prefill numbers uses it ---- */
@@ -154,10 +204,9 @@ function heatAt(t) {
 }
 const heatTop = (best, v) => Math.max(400, Math.ceil((Math.max(best || 0, v || 0) * 1.1) / 100) * 100);
 
-/* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best and
-   its fallback all use that rule ---- */
+/* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; only used in the request history ---- */
 const MIN_READ = 512;
-const readOf = x => (x.prompt_tokens || 0) - (x.reused || 0);
+const readOf = x => Math.max(0, (x.prompt_tokens || 0) - clamp(x.reused || 0, 0, x.prompt_tokens || 0));
 const realRead = x => x.prompt_ms > 0 && readOf(x) >= MIN_READ;
 const readRate = x => readOf(x) / (x.prompt_ms / 1000);
 // the server's best prefill; without one, the fastest real read among the listed requests
@@ -167,122 +216,192 @@ function bestRead(best, reqs) {
   return top ? { tok_s: readRate(top), id: top.id, read_tokens: readOf(top), time: top.time, recent: true } : null;
 }
 
-/* ---- Speed: each figure is a number and one 60 s chart. Best, the cache, the last prompt and the prefix hit are in the number's
-   tooltip and in Requests; the per-slot lines are in Slots ---- */
-function drawHero(live, hist, reqs, best, slots, total) {
-  const generating = live.state === "generating", reading = live.state === "reading";
-  // the live rate while generating, else the newest finished request's that has one
-  const r = reqs[0], rd = reqs.find(x => num(x.decode_tok_s)), last = rd ? rd.decode_tok_s : null;
-  const liveDec = generating && num(live.tok_s), dec = liveDec ? live.tok_s : last;
-  html($("#dec-k"), `${esc(BTI18N.t('hero.decode'))}${!liveDec && last != null ? `<span>${esc(BTI18N.t('hero.decodeLastRequest'))}</span>` : total > 1 && liveDec ? `<span>${esc(BTI18N.t('hero.allSlots'))}</span>` : ""}`);
-  html($("#dec-v"), num(dec) ? `${dec.toFixed(1)}<small>tok/s</small>` : "-");
-  $("#dec-v").classList.toggle("idle", !liveDec);
-  $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
-  html($("#dec-chart"), miniChart(tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec));
-  hoverChart($("#dec-chart"), tail(hist.tok_s));
-  const bd = best.decode, bp = bestRead(best, reqs), conv = M.conversation;
-  const act = slots.filter(x => x.is_processing).length;
-  text($("#dec-sub"), total > 1 ? act ? BTI18N.t('hero.slotsBusy', { total, active: act }) : BTI18N.t('hero.slotsIdle', { total }) : act ? BTI18N.t('hero.oneSlotBusy') : BTI18N.t('hero.oneSlotIdle'));
-  $("#dec-v").title = [bd ? BTI18N.t('hero.bestDecodeTitle', { rate: fmt(bd.tok_s, 1), id: bd.id, tokens: fmt(bd.output_tokens), time: clock(bd.time * 1000) }) : "",
-    cached(conv, live) ? BTI18N.t('hero.chatCachedLine', { n: conv.parked, gib: gib(conv.bytes) }) : ""].filter(Boolean).join("\n");
-
-  // the live read rate while reading, else the newest finished request's that really read its prompt (a follow-up that read a
-  // few tokens past its cache has no meaningful rate)
-  const rp = reqs.find(realRead), lastPre = rp ? readRate(rp) : null;
-  const livePre = (reading || generating) && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
-  const pre = livePre ? live.prefill_tok_s_mean : lastPre;
-  html($("#pre-k"), `${esc(BTI18N.t('hero.prefill'))}${!livePre && lastPre != null ? `<span>${rp === reqs[0] ? esc(BTI18N.t('hero.prefillLastRequest')) : esc(BTI18N.t('hero.lastRead'))}</span>` : ""}`);
-  html($("#pre-v"), num(pre) ? `${fmt(pre)}<small>tok/s</small>` : "-");
-  $("#pre-v").classList.toggle("idle", !livePre);
-  $("#pre-v").style.color = livePre ? heatAt(Math.max(.56, clamp(pre / heatTop(bp && bp.tok_s, pre), 0, 1))) : "";
-  const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
-  html($("#pre-chart"), miniChart(pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre));
-  hoverChart($("#pre-chart"), pa);
-  const lp = r && num(r.prompt_tokens) ? { tokens: fmt(r.prompt_tokens), seconds: num(r.prompt_ms) ? (r.prompt_ms / 1000).toFixed(2) : null } : null;
-  const hit = r && r.prompt_tokens > 0 && num(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null;
-  text($("#pre-sub"), lp ? BTI18N.t(lp.seconds != null ? (hit != null ? 'hero.lastPromptTimedCached' : 'hero.lastPromptTimed') : (hit != null ? 'hero.lastPromptPlainCached' : 'hero.lastPromptPlain'), { ...lp, pct: hit }) : "");
-  $("#pre-v").title = [lp ? BTI18N.t(lp.seconds != null ? 'hero.lastPromptTitleTimed' : 'hero.lastPromptTitlePlain', lp) : "", hit != null ? BTI18N.t('hero.prefixCacheHitLine', { pct: hit }) : "",
-    bp ? BTI18N.t('hero.bestPrefillTitle', { rate: fmt(bp.tok_s), id: bp.id, tokens: fmt(bp.read_tokens) }) : ""].filter(Boolean).join("\n");
+// Show only samples from the current active period. Never substitute completed requests.
+const speedSeries = {dec: [], pre: []};
+function liveRates(live, slots) {
+  const active = live.state === "reading" || live.state === "generating";
+  const decoding = active && (live.state === "generating" || slots.some(s => s.is_processing && s.state === "decode"));
+  const reading = active && (live.state === "reading" || slots.some(s => s.is_processing && s.state === "prefill"));
+  const positive = n => num(n) && n > 0 ? n : 0;
+  return {dec: decoding ? positive(live.tok_s) : 0,
+          pre: reading ? positive(live.prefill_tok_s_mean) : 0};
+}
+function drawHero(live, slots, total) {
+  const rates = liveRates(live, slots);
+  const now = Math.floor(Date.now() / 1000);
+  for (const id of ["dec", "pre"]) {
+    const value = rates[id], running = value > 0;
+    const el = $("#" + id + "-v"), chart = $("#" + id + "-chart");
+    const samples = speedSeries[id];
+    if (!running || (samples.length && now - samples[samples.length - 1].time > 2)) samples.length = 0;
+    if (running) {
+      if (samples.length && samples[samples.length - 1].time === now) samples.pop();
+      samples.push({time: now, value});
+      while (samples.length && samples[0].time <= now - HIST) samples.shift();
+    }
+    const line = Array(HIST).fill(null);
+    for (const s of samples) line[HIST - 1 - (now - s.time)] = s.value;
+    html(el, (running ? fmt(value, id === "dec" ? 1 : 0) : "0") + "<small>tok/s</small>");
+    el.classList.toggle("idle", !running);
+    el.style.color = running ? "var(--accent)" : "";
+    el.title = "";
+    html(chart, miniChart(line, "var(--accent)", "rgba(255,122,61,.14)", value));
+    hoverChart(chart, line);
+  }
+  text($("#dec-k"), BTI18N.t("hero.decode"));
+  text($("#pre-k"), BTI18N.t("hero.prefill"));
+  const count = slots.filter(s => s.is_processing && s.state === "decode").length;
+  text($("#dec-sub"), rates.dec && total > 1 ? BTI18N.t("hero.slotsBusy", {total, active: count}) : "");
+  const p = live.state === "reading" && live.prefill_progress;
+  text($("#pre-sub"), p && p.total > 0 ? fmt(p.done) + " / " + fmt(p.total) + " tok" : "");
 }
 
-/* ---- pure GPU unified-memory hero card (replaces Basalt CPU/GPU offload expert map) ---- */
+/* ---- pure GPU unified-memory hero card (single-node or multi-node cluster with per-node temps) ---- */
+function tempTone(t) {
+  if (!num(t) || t <= 0) return "";
+  if (t >= 85) return " err";
+  if (t >= 75) return " warn";
+  if (t >= 65) return " hot";
+  return "";
+}
 function drawGpuHero(hw, st, eng, totals) {
   const el = $("#gpu-hero");
   if (!el) return;
-  const g = (hw.gpus || [])[0] || {};
-  const gname = shortGpu(((st.gpus || [])[0] || {}).name) || "GPU";
-  const sm = num(g.sm_clock) ? `${fmt(g.sm_clock)} MHz` : "";
-  const tp = num(g.temp) ? `${g.temp.toFixed(1)} °C` : "";
-  const util = num(g.util) ? `${Math.round(g.util)}%` : "0%";
-  const meta = [sm, tp].filter(Boolean).join(" · ");
-  const memUsed = g.mem_used || 0, memTotal = g.mem_total || 1;
+  const G = hw.gpus || [];
+  const g0 = G[0] || {};
+  const multi = G.length > 1;
+  const stNames = Object.fromEntries((st.gpus || []).map(x => [x.index, shortGpu(x.name)]));
+  const gname = multi ? `${G.length}× ${stNames[g0.index] || "DRIVE Thor"}` : (stNames[g0.index] || "DRIVE Thor");
+
+  // Aggregate memory across all nodes when multi-node, else single node
+  const memUsed = multi ? G.reduce((s, x) => s + (x.mem_used || 0), 0) : (g0.mem_used || 0);
+  const memTotal = multi ? (G.reduce((s, x) => s + (x.mem_total || 0), 0) || 1) : (g0.mem_total || 1);
   const freeB = Math.max(0, memTotal - memUsed);
-  const v = g.vram_parts;
-  const memBar = v ? labelledBar([
-    [BTI18N.t('gpu.weights'), "var(--t-vram)", v.experts || 0],
-    [BTI18N.t('gpu.kvCache'), "var(--t-peer)", v.kv || 0],
-    [BTI18N.t('gpu.workspace'), "var(--fg-3)", v.other || 0],
-    [BTI18N.t('gpu.free'), "var(--basalt-800)", freeB],
+  const hasParts = multi ? G.every(x => x.vram_parts) : !!g0.vram_parts;
+  const sumPart = k => G.reduce((s, x) => s + ((x.vram_parts || {})[k] || 0), 0);
+  const memBar = hasParts ? labelledBar([
+    [BTI18N.t('gpu.weights'), "var(--t-vram)", multi ? sumPart("experts") : (g0.vram_parts.experts || 0)],
+    [BTI18N.t('gpu.kvCache'), "var(--t-peer)", multi ? sumPart("kv") : (g0.vram_parts.kv || 0)],
+    [BTI18N.t('gpu.workspace'), "var(--fg-3)", multi ? sumPart("other") : (g0.vram_parts.other || 0)],
+    [BTI18N.t('gpu.free'), "var(--surface-800)", freeB],
   ], memTotal, 420) : bar(memUsed / memTotal);
-  const slotsStr = `${eng.max_slots || 4} × ${kc(eng.max_context || 262144)}`;
-  const prec = `NVFP4 · ${String(eng.kv_dtype || "fp8").toUpperCase()} KV`;
+
+  let meta = "";
+  let midHtml = "";
+  if (multi) {
+    const temps = G.map(x => x.temp).filter(t => num(t) && t > 0);
+    const tMeta = temps.length
+      ? (Math.round(Math.min(...temps)) === Math.round(Math.max(...temps))
+        ? `${Math.round(Math.max(...temps))} °C`
+        : `${Math.round(Math.min(...temps))}–${Math.round(Math.max(...temps))} °C`)
+      : "";
+    const pSum = G.reduce((s, x) => s + (num(x.power) && x.power > 0 ? x.power : 0), 0);
+    const pMeta = pSum > 0 ? `${Math.round(pSum)} W` : "";
+    meta = [tMeta, pMeta].filter(Boolean).join(" · ");
+    midHtml = `<div class="gh-nodes">${G.map(x => {
+      const nName = x.node || `R${x.index}`;
+      const hasT = num(x.temp) && x.temp > 0;
+      const tStr = hasT ? `${Math.round(x.temp)}°C` : "-";
+      const uStr = num(x.util) ? `${Math.round(x.util)}%` : "-";
+      const pStr = num(x.power) && x.power > 0 ? `${x.power.toFixed(0)}W` : "";
+      const tone = tempTone(x.temp);
+      const frac = hasT ? clamp((x.temp - 20) / 70, 0.04, 1) : 0;
+      return `<div class="gh-nd${tone}" title="${esc(`Rank ${x.index} · ${nName}${hasT ? ` · ${x.temp.toFixed(1)} °C` : ""}${pStr ? ` · ${x.power.toFixed(1)} W` : ""}${num(x.sm_clock) && x.sm_clock > 0 ? ` · ${fmt(x.sm_clock)} MHz` : ""}`)}">`
+        + `<div class="gh-nd-top"><span class="gh-nd-n">R${x.index} ${esc(nName)}</span><b class="gh-nd-t${tone}">${tStr}</b></div>`
+        + `<div class="gh-nd-sub"><span>${uStr}${pStr ? ` · ${pStr}` : ""}</span><span>${num(x.mem_used) && x.mem_used > 0 ? `${gib(x.mem_used)}G` : ""}</span></div>`
+        + `<div class="bar4"><i class="${tone.trim()}" style="width:${(frac * 100).toFixed(1)}%"></i></div>`
+        + `</div>`;
+    }).join("")}</div>`;
+  } else {
+    const sm = num(g0.sm_clock) && g0.sm_clock > 0 ? `${fmt(g0.sm_clock)} MHz` : "";
+    const tp = num(g0.temp) && g0.temp > 0 ? `${g0.temp.toFixed(1)} °C` : "";
+    const util = num(g0.util) ? `${Math.round(g0.util)}%` : "0%";
+    meta = [sm, tp].filter(Boolean).join(" · ");
+    midHtml = `<div class="gh-gauges">`
+      + `<div class="gh-g"><div><span>${esc(BTI18N.t('hardware.load'))}</span><b>${util}</b></div>${bar((g0.util || 0) / 100)}</div>`
+      + `<div class="gh-g"><div><span>${esc(BTI18N.t('hardware.temp'))}</span><b>${tp || "-"}</b></div>${bar(clamp(((g0.temp || 0) - 20) / 70, 0, 1))}</div>`
+      + `</div>`;
+  }
+
+  const slotsStr = `${eng.max_slots || 16} × ${kc(eng.max_context || 1048576)}`;
+  const prec = `${String(eng.dense_dtype || "NVFP4").toUpperCase()} · ${String(eng.kv_dtype || "fp8").toUpperCase()} KV`;
   const hitPct = totals && totals.prompt > 0 ? `${Math.round((totals.reused || 0) / totals.prompt * 100)}%` : "-";
   html(el, `<div class="gh-head"><div class="k">${esc(BTI18N.t('gpu.unifiedTitle'))} <span>${esc(gname)}</span></div><div class="gh-meta">${esc(meta)}</div></div>`
     + `<div class="gh-mem"><div class="gh-mem-top"><span>${esc(BTI18N.t('gpu.vram'))}</span><b>${gib(memUsed)} <span class="u">/ ${gib(memTotal)} GiB</span></b></div>${memBar}</div>`
-    + `<div class="gh-gauges">`
-    + `<div class="gh-g"><div><span>${esc(BTI18N.t('hardware.load'))}</span><b>${util}</b></div>${bar((g.util || 0) / 100)}</div>`
-    + `<div class="gh-g"><div><span>${esc(BTI18N.t('hardware.temp'))}</span><b>${tp || "-"}</b></div>${bar(clamp(((g.temp || 0) - 20) / 70, 0, 1))}</div>`
-    + `</div>`
+    + midHtml
     + cells([
       [esc(BTI18N.t('gpu.slots')), esc(slotsStr)],
-      [esc(BTI18N.t('gpu.dflash')), eng.dflash2 ? "DFlash2 + DDTree" : esc(BTI18N.t('gpu.off'))],
-      [esc(BTI18N.t('gpu.vision')), eng.vision ? "27L ViT" : esc(BTI18N.t('gpu.off'))],
+      [esc(BTI18N.t('gpu.dflash')), eng.dflash2 ? "DFlash-2" : (eng.dspark ? "DSpark" : esc(BTI18N.t('gpu.off')))],
+      [eng.interconnect ? "Ring" : esc(BTI18N.t('gpu.vision')), eng.interconnect ? esc(eng.interconnect) : (eng.vision ? "Vision" : esc(BTI18N.t('gpu.off')))],
       [esc(BTI18N.t('gpu.precision')), esc(prec)],
       [esc(BTI18N.t('gpu.cacheHit')), esc(hitPct)],
       ["CUDA", st.cuda ? esc(st.cuda) : "-"],
     ]));
 }
 
-/* ---- tabs: Requests | Slots | Hardware | Logs | Benchmark (keys 1-5, L, B; #tab=...) ---- */
-const TABS = ["req", "slots", "hw", "logs", "bench"];
+/* ---- tabs: Requests | Slots | Hardware | Logs | Benchmark | API & Key | Inspector (keys 1-7, L, B, A, M; #tab=...) ---- */
+const TABS = ["req", "slots", "hw", "logs", "bench", "api", "mon"];
 const fromHash = (/tab=(\w+)/.exec(location.hash) || [])[1];
-let tab = (t => TABS.includes(t) ? t : "req")(fromHash || storeGet("basalt.tab3"));
-function setTab(t) {
+let tab = (t => TABS.includes(t) ? t : "req")(fromHash || storeGet("pico-thor.tab3"));
+function setTab(t, scrollIntoViewOnMobile = false) {
   if (!TABS.includes(t)) return;
-  tab = t; storeSet("basalt.tab3", tab);
+  tab = t; storeSet("pico-thor.tab3", tab);
   draw(); drawPanes();
+  if (scrollIntoViewOnMobile && (window.innerWidth <= 1180 || window.innerHeight <= 739)) {
+    const p = $("#panel");
+    if (p) {
+      const r = p.getBoundingClientRect();
+      if (r.top > window.innerHeight * 0.65 || r.top < 0) {
+        p.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    }
+  }
 }
+$(".brand")?.addEventListener("click", () => setTab("req"));
 $("#tabs").addEventListener("click", e => { const b = e.target.closest("button[data-t]"); if (b) setTab(b.dataset.t); });
-$("#btn-bench")?.addEventListener("click", () => setTab("bench"));
+$("#btn-bench")?.addEventListener("click", () => setTab("bench", true));
+$("#btn-api")?.addEventListener("click", () => setTab("api", true));
+$("#monitor")?.addEventListener("click", e => { e.preventDefault(); setTab("mon", true); });
 document.addEventListener("keydown", e => {
   if (e.target.closest("input, textarea, select, .ms") || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
-  if (k >= "1" && k <= "5") setTab(TABS[+k - 1]);
+  if (k >= "1" && k <= "7") setTab(TABS[+k - 1]);
   else if (k === "l") setTab("logs");
   else if (k === "b") setTab("bench");
+  else if (k === "a") setTab("api");
+  else if (k === "m") setTab("mon");
 });
-$("#ticker").addEventListener("click", () => setTab("logs"));
+$("#ticker").addEventListener("click", () => setTab("logs", true));
 function drawTabs(live, reqs, slots, total, G) {
   const n = live.queued || 0, active = slots.filter(s => s.is_processing).length;
   const benchRunning = window.PICO_BENCH && window.PICO_BENCH.isRunning();
+  const reqBadge = n > 0 ? `+${n}` : String(reqs.length || 0);
+  const slotBadge = `${active}/${Math.max(1, total)}`;
+  const gpuBadge = G.length ? BTI18N.t(G.length === 1 ? 'tabs.gpuOne' : 'tabs.gpus', { n: G.length }) : "0 GPU";
+  const logBadge = warnCount ? `!${warnCount}` : fmt(logCount || 0);
   const T = [
-    ["req", BTI18N.t('tabs.requests'), n ? BTI18N.t('tabs.queuedBadge', { n }) : reqs.length ? String(reqs.length) : "", n ? "hot" : ""],
-    ["slots", BTI18N.t('tabs.slots'), active ? (total > 1 ? BTI18N.t('tabs.activeOf', { active, total }) : BTI18N.t('tabs.oneActive')) : total > 1 ? "" : BTI18N.t('tabs.oneSlot'), active ? "hot" : ""],
-    ["hw", BTI18N.t('tabs.hardware'), G.length ? BTI18N.t(G.length === 1 ? 'tabs.gpuOne' : 'tabs.gpus', { n: G.length }) : "", ""],
-    ["logs", BTI18N.t('tabs.logs'), warnCount ? BTI18N.t('tabs.warnBadge', { n: warnCount }) : logCount ? fmt(logCount) : "", warnCount ? "warn" : ""],
-    ["bench", BTI18N.t('tabs.bench'), benchRunning ? BTI18N.t('requests.running') : "", benchRunning ? "hot" : ""],
+    ["req", BTI18N.t('tabs.requests'), reqBadge, n ? "hot" : "", "n-req"],
+    ["slots", BTI18N.t('tabs.slots'), slotBadge, active ? "hot" : "", "n-slots"],
+    ["hw", BTI18N.t('tabs.hardware'), gpuBadge, "", "n-gpu"],
+    ["logs", BTI18N.t('tabs.logs'), logBadge, warnCount ? "warn" : "", "n-log"],
+    ["bench", BTI18N.t('tabs.bench'), "", benchRunning ? "hot" : "", ""],
+    ["api", BTI18N.t('tabs.api'), "", "", ""],
+    ["mon", BTI18N.t('tabs.monitor'), "", "", ""],
   ];
-  html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
-    + `<span>${esc(t[1])}</span>${t[2] ? `<em class="${t[3]}">${esc(t[2])}</em>` : ""}</button>`).join(""));
+  html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" class="${t[3] === "hot" && !t[4] ? "running" : ""}" aria-selected="${t[0] === tab}">`
+    + `<span>${esc(t[1])}</span>${t[4] ? `<em id="${t[4]}" class="${t[3]}">${esc(t[2])}</em>` : ""}</button>`).join(""));
   const logBtn = $("#tabs").querySelector('button[data-t="logs"]');
   if (logBtn) logBtn.title = warnCount ? BTI18N.t('tabs.logLinesWarnings', { n: fmt(logCount), warnings: warnCount }) : BTI18N.t('tabs.logLines', { n: fmt(logCount) });
 }
 function drawPanes() {
-  TABS.forEach(t => { $(`#p-${t}`).hidden = t !== tab; });
-  $("#panel")?.classList.toggle("tall", tab === "bench");
+  TABS.forEach(t => { const el = $(`#p-${t}`); if (el) el.hidden = t !== tab; });
+  $("#btn-api")?.classList.toggle("on", tab === "api");
+  $("#btn-bench")?.classList.toggle("on", tab === "bench");
   $("#lfilter").hidden = tab !== "logs"; if (tab !== "logs") $("#jump").hidden = true;
   if (tab === "logs" && follow) logEl.scrollTop = logEl.scrollHeight;
   if (tab === "bench" && window.PICO_BENCH) window.PICO_BENCH.mount($("#p-bench"), M);
+  if (tab === "api" && window.PICO_API) window.PICO_API.mount($("#p-api"));
+  if (window.PICO_API) window.PICO_API.mountMonitor($("#p-mon"), tab === "mon");
 }
 
 /* ---- Slots: 1 slot is one card across the panel, 2 side by side, 4 a 2x2 grid; past 4, two columns of compact rows ---- */
@@ -392,7 +511,7 @@ function cellBlock(parts) {
 function slotStrip(s, series, max) {
   const A = tail(s.accept_hist || []).map(v => v > 0 ? v : null), amax = Math.max(1, ...A.filter(num));
   const y = v => 100 - 6 - Math.min(v, max) / max * 90;
-  const ticks = A.map((v, i) => v == null ? "" : `<line x1="${(i / (A.length - 1) * 100).toFixed(2)}" x2="${(i / (A.length - 1) * 100).toFixed(2)}" y1="100" y2="${(100 - v / amax * 22).toFixed(1)}" stroke="var(--basalt-500)" stroke-width="1" vector-effect="non-scaling-stroke"/>`).join("");
+  const ticks = A.map((v, i) => v == null ? "" : `<line x1="${(i / (A.length - 1) * 100).toFixed(2)}" x2="${(i / (A.length - 1) * 100).toFixed(2)}" y1="100" y2="${(100 - v / amax * 22).toFixed(1)}" stroke="var(--surface-500)" stroke-width="1" vector-effect="non-scaling-stroke"/>`).join("");
   const run = s.is_processing, line = lines(series, y).map(p => poly(p, `stroke="${run ? "var(--accent)" : "var(--fg-3)"}" stroke-width="1.4"`)).join("");
   const a = stats(A);
   return `<div class="strip"><div class="sh"><span>${esc(BTI18N.t('slots.decodeLast60Max', { max: tick(max) }))}</span><span>${a ? esc(BTI18N.t('slots.avgTokWindow', { avg: a.avg.toFixed(2) })) : ""}</span></div>`
@@ -461,9 +580,9 @@ function queuePane(live) {
   const q = live.queue || [], n = live.queued || 0;
   if (!n && !q.length) return `<div class="qnone">${esc(BTI18N.t('requests.queueEmpty'))}</div>`;
   const toks = q.reduce((t, r) => t + (num(r.prompt_tokens) ? r.prompt_tokens : 0), 0);
-  return `<div class="qsum"><span>${esc(BTI18N.t('requests.promptWaiting', { n: fmt(Math.max(n, q.length)) }))}</span><span>${esc(BTI18N.t('requests.tokToRead', { n: fmt(toks) }))}</span></div>`
+  return `<div class="qsum"><span>${esc(BTI18N.t('requests.promptWaiting', { n: fmt(Math.max(n, q.length)) }))}</span><span>${esc(BTI18N.t('requests.tokToRead', { n: tok(toks) }))}</span></div>`
     + `<table><thead><tr><th>${esc(BTI18N.t('requests.thApi'))}</th><th class="r">${esc(BTI18N.t('requests.thPromptTok'))}</th><th class="r">${esc(BTI18N.t('requests.thWaiting'))}</th></tr></thead><tbody>`
-    + q.map(r => `<tr><td>${esc(API[r.api] || r.api || "-")}</td><td class="r">${num(r.prompt_tokens) ? fmt(r.prompt_tokens) : "-"}</td><td class="r">${mss(r.waited_s || 0)}</td></tr>`).join("")
+    + q.map(r => `<tr><td>${esc(API[r.api] || r.api || "-")}</td><td class="r">${num(r.prompt_tokens) ? tok(r.prompt_tokens) : "-"}</td><td class="r">${mss(r.waited_s || 0)}</td></tr>`).join("")
     + `</tbody></table>`;
 }
 // stacked columns, one per recent request, oldest first: prompt read (the uncached part) / generated, scaled to the largest
@@ -489,9 +608,11 @@ function ctxHistory(reqs) {
 }
 function lastList(reqs, best) {
   const r = reqs[0], bd = best.decode, bp = bestRead(best, reqs);
+  const parts = r ? tokenParts({prompt: r.prompt_tokens, reused: r.reused}) : tokenParts(null);
   return `<h3>${esc(BTI18N.t('requests.lastRequest'))}</h3><dl class="kv">`
-    + kv(esc(BTI18N.t('requests.prompt')), r && num(r.prompt_tokens) ? num(r.prompt_ms) ? esc(BTI18N.t('requests.promptTokensTimed', { tokens: fmt(r.prompt_tokens), seconds: (r.prompt_ms / 1000).toFixed(2) })) : esc(BTI18N.t('requests.promptTokensPlain', { tokens: fmt(r.prompt_tokens) })) : "-")
-    + kv(esc(BTI18N.t('requests.prefixCacheHit')), r && r.prompt_tokens > 0 && num(r.reused) ? `${Math.round(r.reused / r.prompt_tokens * 100)}%` : "-")
+    + kv(esc(BTI18N.t('requests.prompt')), r && num(r.prompt_tokens) ? num(r.prompt_ms) ? esc(BTI18N.t('requests.promptTokensTimed', { tokens: tok(parts.prompt), seconds: (r.prompt_ms / 1000).toFixed(2) })) : esc(BTI18N.t('requests.promptTokensPlain', { tokens: tok(parts.prompt) })) : "-")
+    + kv(esc(BTI18N.t('requests.promptRead')), r && num(r.prompt_tokens) ? tok(parts.read) : "-")
+    + kv(esc(BTI18N.t('requests.prefixCacheHit')), r && parts.hit != null ? `${parts.hit.toFixed(1)}% <span class="u">${tok(parts.reused)}</span>` : "-")
     + kv(esc(BTI18N.t('requests.decode')), r && num(r.decode_tok_s) ? `${r.decode_tok_s.toFixed(1)} tok/s` : "-") + `</dl>`
     + `<h3>${esc(BTI18N.t('requests.bestSinceStarted'))}</h3><dl class="kv">`
     + (bd ? `<div title="${esc(BTI18N.t('requests.bestDecodeTitle', { id: bd.id, tokens: fmt(bd.output_tokens), time: clock(bd.time * 1000) }))}"><dt>${esc(BTI18N.t('requests.decode'))}</dt><dd>${fmt(bd.tok_s, 1)} tok/s</dd></div>` : kv(BTI18N.t('requests.decode'), "-"))
@@ -507,12 +628,15 @@ function cacheList(conv, live) {
 }
 function sessionList(t) {
   const n = t && num(t.requests) ? t : null;
+  const parts = tokenParts(n);
   return `<h3>${esc(BTI18N.t('requests.totals'))}</h3><dl class="kv">`
-    + (n ? kv(esc(BTI18N.t('requests.requestsServed')), fmt(n.requests)) + kv(esc(BTI18N.t('requests.tokensWritten')), fmt(n.written)) + kv(esc(BTI18N.t('requests.promptTokens')), fmt(n.prompt)) + kv(esc(BTI18N.t('requests.reusedFromCache')), fmt(n.reused))
-      + kv(esc(BTI18N.t('requests.timeReading')), esc(dur(n.prompt_ms))) + kv(esc(BTI18N.t('requests.timeGenerating')), esc(dur(n.decode_ms)))
-      + kv(esc(BTI18N.t('requests.averageDecode')), n.decode_ms > 0 ? `${(n.written / (n.decode_ms / 1000)).toFixed(1)} <span class="u">tok/s</span>` : "-")
-      + kv(esc(BTI18N.t('requests.averageRead')), n.prompt_ms > 0 ? `${fmt((n.prompt - n.reused) / (n.prompt_ms / 1000))} <span class="u">tok/s</span>` : "-")
-      + kv(esc(BTI18N.t('requests.uptime')), esc(uptime())) : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
+    + (n
+      ? kv(esc(BTI18N.t('requests.requestsServed')), fmt(n.requests))
+      + kv(esc(BTI18N.t('requests.promptRead')), tok(parts.read))
+      + kv(esc(BTI18N.t('requests.averageDecode')), n.decode_ms > 0 ? `${((n.decoded ?? n.written) / (n.decode_ms / 1000)).toFixed(1)} <span class="u">tok/s</span>` : "-")
+      + kv(esc(BTI18N.t('requests.averageRead')), n.prompt_ms > 0 ? `${fmt(parts.read / (n.prompt_ms / 1000))} <span class="u">tok/s</span>` : "-")
+      + kv(esc(BTI18N.t('requests.uptime')), esc(uptime()))
+      : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
 }
 function drawReq(live, reqs, total) {
   const root = $("#p-req");
@@ -520,11 +644,14 @@ function drawReq(live, reqs, total) {
     root.innerHTML = `<div class="rq"><div class="rq-main"><div class="rq-q"></div><div class="rq-rec"></div></div>`
       + `<div class="rq-side chart"></div><div class="rq-side fixed rq-last"></div><div class="rq-side fixed rq-totals"></div></div>`;
   }
-  html(root.querySelector(".rq-q"), `<h3>${esc(BTI18N.t('requests.queue'))}</h3>${queuePane(live)}`);
+  const qEmpty = !(live.queued > 0) && !(live.queue && live.queue.length);
+  html(root.querySelector(".rq-q"), qEmpty
+    ? `<h3>${esc(BTI18N.t('requests.queue'))}<span>${esc(BTI18N.t('requests.queueEmpty'))}</span></h3>`
+    : `<h3>${esc(BTI18N.t('requests.queue'))}</h3><div class="rq-q-wrap">${queuePane(live)}</div>`);
   const recEl = root.querySelector(".rq-rec");
   const prevWrap = recEl.querySelector(".rq-tbl-wrap");
   const st = prevWrap ? prevWrap.scrollTop : 0, sl = prevWrap ? prevWrap.scrollLeft : 0;
-  const recHtml = `<h3>${esc(BTI18N.t('requests.recentRequests'))}</h3><div class="rq-tbl-wrap">${requestsPane(live, reqs, total > 1)}</div>`;
+  const recHtml = `<h3>${esc(BTI18N.t('requests.recentRequests'))}${reqs.length ? `<span>${reqs.length}</span>` : ""}</h3><div class="rq-tbl-wrap">${requestsPane(live, reqs, total > 1)}</div>`;
   if (drawn.get(recEl) !== recHtml) {
     recEl.innerHTML = recHtml;
     drawn.set(recEl, recHtml);
@@ -577,9 +704,18 @@ function sbTable(G, H, names) {
 }
 // a labelled stacked bar: each segment's name and value sit under its start; one too narrow for its label keeps only a tooltip
 function labelledBar(parts, T, px) {
-  let at = 0, end = -1;
-  const segs = parts.map(p => { const w = p[2] / T * 100, c = { ...p, at, w }; at += w; return c; });
-  segs.forEach(c => { const need = (Math.max(c[0].length, 4) * 7 + 10) / px * 100; c.show = c.at >= end && c.at + need <= 101; c.right = !c.show && c.at + c.w >= 99.9 && 100 - need >= end; if (c.show) end = c.at + need; });
+  let at = 0, end = -1, hasRight = false;
+  const segs = parts.map(p => { const w = clamp(p[2] / T * 100, 0, 100 - at), c = { ...p, at, w }; at += w; return c; });
+  segs.forEach(c => {
+    if (c.w <= 0.1) return;
+    const vStr = gib(c[2]);
+    const cPx = /[^\x00-\x7F]/.test(c[0]) ? 11.2 : 6.6;
+    const need = (c[0].length * cPx + vStr.length * 6.8 + 14) / px * 100;
+    c.show = c.at >= end && c.at + need <= 101;
+    c.right = !c.show && !hasRight && c.at + c.w >= 99.5 && 100 - need >= end;
+    if (c.show) end = c.at + need;
+    if (c.right) hasRight = true;
+  });
   return `<div class="lbar"><div class="sbar">${segs.map(c => `<i style="width:${c.w.toFixed(2)}%;background:${c[1]}" title="${esc(BTI18N.t('hardware.segmentTitle', { name: c[0], gib: gib(c[2]) }))}"></i>`).join("")}</div>`
     + `<div class="lb">${segs.filter(c => c.show || c.right).map(c => `<span style="${c.right ? "right:0;align-items:flex-end" : `left:${c.at.toFixed(2)}%`}"><em>${esc(c[0])}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
 }
@@ -587,7 +723,7 @@ const VP = [["experts", BTI18N.t('gpu.weights'), "var(--t-vram)"], ["kv", BTI18N
 function vramSplit(g, px) {
   const v = g.vram_parts, T = g.mem_total || 1;
   if (!v) return bar(g.mem_used / T);
-  const parts = VP.filter(p => v[p[0]] > 0).map(p => [p[1], p[2], v[p[0]]]).concat([[BTI18N.t('gpu.free'), "var(--basalt-800)", Math.max(0, T - g.mem_used)]]);
+  const parts = VP.filter(p => v[p[0]] > 0).map(p => [p[1], p[2], v[p[0]]]).concat([[BTI18N.t('gpu.free'), "var(--surface-800)", Math.max(0, T - g.mem_used)]]);
   return labelledBar(parts, T, px);
 }
 const cells = rows => `<dl class="cells">${rows.filter(Boolean).map(r => `<div${r[2] ? ` title="${esc(r[2])}"` : ""}><dt>${r[0]}</dt><dd>${r[1]}</dd></div>`).join("")}</dl>`;
@@ -600,26 +736,71 @@ function drawHw(hw, st, hist, eng) {
     html($("#p-hw"), `<div class="empty">${esc(BTI18N.t('hardware.noGpuReadings'))}</div>`);
     return;
   }
-  const g = G[0], h = H[g.index] || {};
-  const title = `GPU ${g.index} · ${named[g.index] || "GPU"}`;
-  const hasPower = num(g.power) && g.power > 0;
-  const charts = hasPower
-    ? `<div class="gch3">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
-    : `<div class="gch2">${sbLoad(tail(h.util), g.util)}${sbTemp(tail(h.temp), g.temp)}</div>`;
-  const slotsStr = `${eng.max_slots || 4} × ${kc(eng.max_context || 262144)}`;
-  const prec = `NVFP4 · ${String(eng.kv_dtype || "fp8").toUpperCase()} KV`;
-  const detail = cells([
-    when(g.sm_clock, [esc(BTI18N.t('hardware.smClock')), `${fmt(g.sm_clock)} <span class="u">MHz</span>`]),
+  const slotsStr = `${eng.max_slots || 16} × ${kc(eng.max_context || 1048576)}`;
+  const prec = `${String(eng.dense_dtype || "NVFP4").toUpperCase()} · ${String(eng.kv_dtype || "fp8").toUpperCase()} KV`;
+
+  if (G.length === 1) {
+    const g = G[0], h = H[g.index] || {};
+    const title = `GPU ${g.index} · ${named[g.index] || "GPU"}`;
+    const hasPower = num(g.power) && g.power > 0;
+    const charts = hasPower
+      ? `<div class="gch3">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
+      : `<div class="gch2">${sbLoad(tail(h.util), g.util)}${sbTemp(tail(h.temp), g.temp)}</div>`;
+    const detail = cells([
+      when(g.sm_clock, [esc(BTI18N.t('hardware.smClock')), `${fmt(g.sm_clock)} <span class="u">MHz</span>`]),
+      [esc(BTI18N.t('hardware.driver')), st.driver ? `${esc(st.driver)} <span class="u">CUDA ${esc(st.cuda || "-")}</span>` : "-"],
+      [esc(BTI18N.t('gpu.slots')), esc(slotsStr)],
+      [esc(BTI18N.t('gpu.precision')), esc(prec)],
+      [esc(BTI18N.t('hardware.uptime')), esc(uptime())],
+      eng.version ? [esc(eng.name || "pico-thor"), `${esc(eng.version)}${eng.commit ? ` <span class="u">${esc(eng.commit)}</span>` : ""}`] : null,
+    ]);
+    html($("#p-hw"), `<div class="hw-gpu-only"><div class="gpu one"><div class="gh"><span class="gn">${esc(title)}</span><span class="gm">${gpuMeta(g)}</span></div>`
+      + charts
+      + `<section class="vb"><h4>${esc(BTI18N.t('gpu.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, 1100)}</section>`
+      + detail + `</div></div>`);
+    return;
+  }
+
+  // Multi-node cluster view: summary strip + per-node GPU cards (each with live temp/load/power sparklines & memory)
+  const temps = G.map(x => x.temp).filter(t => num(t) && t > 0);
+  const tempSum = temps.length
+    ? `${Math.round(Math.min(...temps))}–${Math.round(Math.max(...temps))} <span class="u">°C (avg ${(temps.reduce((a, b) => a + b, 0) / temps.length).toFixed(1)})</span>`
+    : "-";
+  const pwrTotal = G.reduce((s, x) => s + (num(x.power) && x.power > 0 ? x.power : 0), 0);
+  const memUsed = G.reduce((s, x) => s + (x.mem_used || 0), 0);
+  const memTotal = G.reduce((s, x) => s + (x.mem_total || 0), 0);
+  const summary = cells([
+    [esc(BTI18N.t('hardware.temp')), tempSum],
+    [esc(BTI18N.t('hardware.power')), pwrTotal > 0 ? `${pwrTotal.toFixed(1)} <span class="u">W</span>` : "-"],
+    [esc(BTI18N.t('gpu.vram')), `${gib(memUsed)} <span class="u">/ ${gib(memTotal)} GiB</span>`],
     [esc(BTI18N.t('hardware.driver')), st.driver ? `${esc(st.driver)} <span class="u">CUDA ${esc(st.cuda || "-")}</span>` : "-"],
     [esc(BTI18N.t('gpu.slots')), esc(slotsStr)],
-    [esc(BTI18N.t('gpu.precision')), esc(prec)],
+    eng.interconnect ? ["Ring", esc(eng.interconnect)] : [esc(BTI18N.t('gpu.precision')), esc(prec)],
     [esc(BTI18N.t('hardware.uptime')), esc(uptime())],
-    eng.version ? ["pico-thor", `${esc(eng.version)}${eng.commit ? ` <span class="u">${esc(eng.commit)}</span>` : ""}`] : null,
+    eng.version ? [esc(eng.name || "pico-thor"), `${esc(eng.version)}${eng.commit ? ` <span class="u">${esc(eng.commit)}</span>` : ""}`] : null,
   ]);
-  html($("#p-hw"), `<div class="hw-gpu-only"><div class="gpu one"><div class="gh"><span class="gn">${esc(title)}</span><span class="gm">${gpuMeta(g)}</span></div>`
-    + charts
-    + `<section class="vb"><h4>${esc(BTI18N.t('gpu.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, 1100)}</section>`
-    + detail + `</div></div>`);
+
+  const cards = G.map(g => {
+    const h = H[g.index] || {};
+    const title = `Rank ${g.index} · ${g.node || named[g.index] || `GPU ${g.index}`}`;
+    const hasT = num(g.temp) && g.temp > 0;
+    const hasP = num(g.power) && g.power > 0;
+    const tone = tempTone(g.temp);
+    const metaParts = [
+      hasT ? `<b class="nd-t${tone}">${g.temp.toFixed(0)} °C</b>` : `<span class="dim">- °C</span>`,
+      hasP ? `${g.power.toFixed(1)} W` : "",
+      num(g.sm_clock) && g.sm_clock > 0 ? `${fmt(g.sm_clock)} MHz` : "",
+    ].filter(Boolean).join(" · ");
+    const charts = hasP
+      ? `<div class="gch3">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
+      : `<div class="gch2">${sbLoad(tail(h.util), g.util)}${sbTemp(tail(h.temp), g.temp)}</div>`;
+    return `<article class="gpu node-card"><div class="gh"><span class="gn">${esc(title)}</span><span class="gm">${metaParts}</span></div>`
+      + charts
+      + `<section class="vb"><h4>${esc(BTI18N.t('gpu.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, 520)}</section>`
+      + `</article>`;
+  }).join("");
+
+  html($("#p-hw"), `<div class="hw-gpu-only hw-multi">${summary}<div class="hw-nodes">${cards}</div></div>`);
 }
 
 /* ---- several models: the picker names the model and choosing an unloaded one loads it; Unload beside the name ---- */
@@ -721,7 +902,7 @@ function drawUnload(models, live) {
 }
 $("#unload").addEventListener("click", e => control("v1/unload", e.currentTarget.dataset.v));
 
-/* ---- the no-model screen saver: a field of basalt column tops seen from above, on its own. A soft band of light crosses it every ~40 s,
+/* ---- the no-model screen saver: a field of hexagonal column tops seen from above, on its own. A soft band of light crosses it every ~40 s,
    and now and then one column flares ember and cools back to stone over ~9 s. The mark's seven columns sit at the centre, its
    middle one ember. Canvas at 8 frames a second, skipped while the tab is hidden and stopped when a model loads;
    prefers-reduced-motion draws one still frame. ---- */
@@ -803,9 +984,13 @@ function draw() {
   else if (pending && pending.path === "v1/load") setState("loading", ACT["v1/load"][0]);
   else if (up) setState("loading", BTI18N.t('ui.checkingModelsLine', { checked: up.checked, total: up.total }));
   else setState(live.state || BTI18N.t('ui.idleLowercase'), weights ? BTI18N.t('ui.loading') : ld ? BTI18N.t('ui.wakingUp') : live.queued > 0 ? BTI18N.t('ui.stateQueued', { state: name, queued: live.queued }) : none ? models.some(m => m.status.value === "failed") ? BTI18N.t('ui.loadFailed') : BTI18N.t('ui.noModel') : sw);
-  const pct = weights && num(ld.percent) ? ld.percent : null;
-  text($("#pct"), pct === null ? "" : `${pct}%`); $("#pct").hidden = pct === null;
-  $("#pbar").hidden = !weights; $("#pbar").firstElementChild.style.width = `${pct || 0}%`;
+  const pf = live.state === "reading" && live.prefill_progress ? live.prefill_progress : null;
+  const showBar = weights || (pf && num(pf.percent));
+  const pct = weights && num(ld.percent) ? ld.percent : (pf && num(pf.percent) ? pf.percent : null);
+  text($("#pct"), pct === null ? "" : `${Math.round(pct)}%`);
+  if (pf) $("#state").title = `${Math.round(pct || 0)}% · ${kt(pf.done || 0)}/${kt(pf.total || 0)}`;
+  $("#pct").hidden = pct === null;
+  $("#pbar").hidden = !showBar; $("#pbar").firstElementChild.style.width = `${clamp(pct || 0, 0, 100)}%`;
   text($("#model"), eng.model || "");
   drawModels(models, eng.model);
   drawUnload(models, live);
@@ -815,7 +1000,7 @@ function draw() {
   $("#none").hidden = !none;
   if (none && !$("#ss")) html($("#none"), `<canvas id="ss" aria-hidden="true"></canvas>`);
   saver(none);
-  drawHero(live, hist, reqs, M.best || {}, slots, total);
+  drawHero(live, slots, total);
   if (!none) drawGpuHero(M.hardware || {}, M.hardware_static || {}, eng, M.totals || {});
   drawTabs(live, reqs, slots, total, (M.hardware || {}).gpus || []);
   // only the open pane is drawn; the others are drawn when opened
@@ -823,6 +1008,7 @@ function draw() {
   else if (tab === "slots") drawSlots(slots, slots.map((_, k) => tail((hist.slot_tok_s || [])[k])), reqs, total);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
   else if (tab === "bench" && window.PICO_BENCH) window.PICO_BENCH.sync(M);
+  if (window.PICO_API) window.PICO_API.sync(M);
 }
 
 /* ---- logs: a level class per line, a warning count, the footer ticker, a filter ---- */
@@ -911,10 +1097,19 @@ function stream(path, receive, status) {
   window.addEventListener("pageshow", () => { if (stopped) { stopped = false; connect(); } });
   return connect;
 }
+let staleLiveTimer;
+function clearLiveRates() {
+  clearTimeout(staleLiveTimer);
+  if (M) M.live = {...M.live, state: "offline", tok_s: 0, prefill_tok_s_mean: 0, prefill_progress: null};
+  drawHero({}, [], 0);
+}
 const connectState = stream(() => "api/state/stream", data => {
+  clearTimeout(staleLiveTimer);
+  staleLiveTimer = setTimeout(clearLiveRates, 3500);
   M = data; settle(M.models || [], true); $("#auth").hidden = true; draw();
 }, state => {
   if (state === "locked" || state === "offline") {
+    clearLiveRates();
     $("#auth").hidden = state !== "locked"; M = null;
     setState("offline", state === "locked" ? BTI18N.t('ui.locked') : BTI18N.t('ui.offline'));
   }
@@ -936,19 +1131,19 @@ const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
 }, state => text($("#log-status"), { connecting: BTI18N.t('ui.connecting'), locked: BTI18N.t('ui.apiKeyRequired'),
   live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[state]));
 $("#auth").onsubmit = e => {
-  e.preventDefault(); apiKey = $("#key").value.trim(); storeSet("basalt.key", apiKey);
+  e.preventDefault(); apiKey = $("#key").value.trim(); storeSet("pico-thor.key", apiKey);
   connectState(); connectLogs();
 };
 
 /* ---- pricing dialog ---- */
-/* ---- support: the footer heart opens a quiet dialog of links; it never opens by itself ---- */
+/* ---- about: the footer bolt opens a quiet dialog describing pico-thor; it never opens by itself ---- */
 function openSupport() {
   let d = $("#support-dlg");
   if (!d) {
     d = document.createElement("dialog"); d.id = "support-dlg"; d.className = "price";
     const out = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     const link = (href, name, note) => `<a class="support-link" href="${href}" target="_blank" rel="noopener noreferrer"><b>${name}</b><span>${note}</span>${out}</a>`;
-    d.innerHTML = `<form method="dialog"><div class="price-head"><h3>${esc(BTI18N.t('support.title'))}</h3><p>${esc(BTI18N.t('support.ledeFree'))} ${esc(BTI18N.t('support.ledeSponsorship'))}</p></div><div class="support-links">${link("https://github.com/jesdga95/basalt", "jesdga95/basalt (MIT)", "Upstream Web UI")}${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", esc(BTI18N.t('support.monthlyOrOneTime')))}</div><p class="support-alt">${esc(BTI18N.t('support.altBefore'))} <a href="https://github.com/jesdga95/basalt" target="_blank" rel="noopener noreferrer">${esc(BTI18N.t('support.altLinkText'))}</a> ${esc(BTI18N.t('support.altAfter'))}</p><div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost">${esc(BTI18N.t('support.close'))}</button></div></form>`;
+    d.innerHTML = `<form method="dialog"><div class="price-head"><h3>${esc(BTI18N.t('support.title'))}</h3><p>${esc(BTI18N.t('support.ledeFree'))}</p></div><div class="support-links">${link("https://github.com/tu95/pico-thor", "tu95/pico-thor (MIT)", esc(BTI18N.t('support.repoNote')))}${link("https://github.com/tu95/pico-thor/releases", "GitHub Releases", esc(BTI18N.t('support.releasesNote')))}</div><div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost">${esc(BTI18N.t('support.close'))}</button></div></form>`;
     document.body.append(d);
     d.onclick = e => { if (e.target === d) d.close(); };
   }
@@ -996,7 +1191,7 @@ function openPricing() {
 }
 // the summary card's right side, two lines: requests, then tokens in and out, short (2.4M, 1.28B)
 const short = v => v >= 1e9 ? `${(v / 1e9).toFixed(2)}B` : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}K` : String(v);
-const priceMeta = t => `<b>${esc(BTI18N.t('pricing.metaRequests', { n: short(t.requests || 0) }))}</b><br><b>${esc(BTI18N.t('pricing.metaPromptOutput', { prompt: short(t.prompt || 0), output: short(t.written || 0) }))}</b>`;
+const priceMeta = t => { const p = tokenParts(t); return `<b>${esc(BTI18N.t('pricing.metaRequests', { n: short(t.requests || 0) }))}</b><br><b>${esc(BTI18N.t('pricing.metaPromptOutput', { prompt: tok(p.prompt), output: tok(t.written || 0) }))}</b>`; };
 function priceMsg(text, kind = "") { const m = $("#p-msg"); m.textContent = text; m.className = "price-msg" + (kind ? " " + kind : ""); }
 const authHeaders = () => ({ "Content-Type": "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) });
 async function savePricing() {
@@ -1031,4 +1226,5 @@ async function resetTotals() {
 
 $("#host").textContent = location.host;
 fetch("health").then(r => r.json()).then(h => { $("#keyed").hidden = !h.api_key; }).catch(() => {});
+if (window.PICO_API) window.PICO_API.init(setTab);
 drawPanes(); connectState(); connectLogs();

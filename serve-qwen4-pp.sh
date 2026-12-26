@@ -35,6 +35,7 @@ PP_PEER="${PICO_PP_PEER:-}"
 PP_BIND="${PICO_PP_BIND:-0.0.0.0}"
 PP_PORT="${PICO_PP_PORT:-39655}"
 PP_ALLOW_PEER="${PICO_PP_ALLOW_PEER:-}"
+PP_TOKEN="${PICO_PP_TOKEN:-}"
 PP_SPLIT="${PICO_PP_SPLIT:-21}"
 PP_CHUNK="${PICO_PP_CHUNK:-3072}"
 PP_DEPTH="${PICO_PP_DEPTH:-8}"
@@ -54,6 +55,8 @@ HOST="${PICO_HOST:-0.0.0.0}"
 PORT="${PICO_PORT:-8000}"
 WEB_DIR="${PICO_WEB_DIR:-$ROOT_DIR/web}"
 API_KEY="${PICO_API_KEY:-}"
+API_KEY_FILE="${PICO_API_KEY_FILE:-}"
+CORS_ORIGIN="${PICO_CORS_ALLOW_ORIGIN:-}"
 KV_RAM_CACHE_GB="${PICO_KV_RAM_CACHE_GB:-0}"
 EXTRA_ARGS="${PICO_EXTRA_ARGS:-}"
 
@@ -64,6 +67,7 @@ while [[ $# -gt 0 ]]; do
         --pp-bind)          PP_BIND="$2"; shift 2 ;;
         --pp-port)          PP_PORT="$2"; shift 2 ;;
         --pp-allow-peer)    PP_ALLOW_PEER="$2"; shift 2 ;;
+        --pp-token)         PP_TOKEN="$2"; shift 2 ;;
         --pp-split)         PP_SPLIT="$2"; shift 2 ;;
         --pp-chunk)         PP_CHUNK="$2"; shift 2 ;;
         --pp-depth)         PP_DEPTH="$2"; shift 2 ;;
@@ -79,6 +83,8 @@ while [[ $# -gt 0 ]]; do
         --port)             PORT="$2"; shift 2 ;;
         --alias)            ALIAS="$2"; shift 2 ;;
         --api-key)          API_KEY="$2"; shift 2 ;;
+        --api-key-file)     API_KEY_FILE="$2"; shift 2 ;;
+        --cors-origin)      CORS_ORIGIN="$2"; shift 2 ;;
         -h|--help)
             cat <<EOF
 Usage:
@@ -145,6 +151,9 @@ fi
 if [[ -n "$SUBSPACE_ALPHA" ]]; then
     COMMON_ARGS+=(--subspace-alpha "$SUBSPACE_ALPHA")
 fi
+if [[ -n "$PP_TOKEN" ]]; then
+    COMMON_ARGS+=(--pp-token "$PP_TOKEN")
+fi
 
 if [[ "$PP_STAGE" == "1" ]]; then
     COMMON_ARGS+=(--pp-bind "$PP_BIND")
@@ -186,6 +195,12 @@ STAGE2_ARGS=(
 )
 if [[ -n "$API_KEY" ]]; then
     STAGE2_ARGS+=(--api-key "$API_KEY")
+fi
+if [[ -n "$API_KEY_FILE" ]]; then
+    STAGE2_ARGS+=(--api-key-file "$API_KEY_FILE")
+fi
+if [[ -n "$CORS_ORIGIN" ]]; then
+    STAGE2_ARGS+=(--cors-origin "$CORS_ORIGIN")
 fi
 if [[ -n "$KV_RAM_CACHE_GB" && "$KV_RAM_CACHE_GB" != "0" && "$KV_RAM_CACHE_GB" != "0.0" ]]; then
     STAGE2_ARGS+=(--kv-ram-cache-gb "$KV_RAM_CACHE_GB")
