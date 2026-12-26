@@ -84,4 +84,12 @@ Full model download links, HugePages profiles, client configs (Claude Code / Cod
 ## License & Attribution
 
 - License: [MIT](LICENSE) (see [`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES)).
-- Credits: [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4), `RadixArk`, `dari-ai`, `meta-models`, `Merkyor`, and `OpenUncensored`.
+- **Engine & UI Attribution**:
+  - Zero-framework CUDA architecture inspiration: [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (`https://github.com/Picom-code/pico-dgx-ds4`)
+  - Web Console inspiration: [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (`https://github.com/jesdga95/basalt`), [`MiaAI-Lab/sparkDash`](https://github.com/MiaAI-Lab/sparkDash) (`https://github.com/MiaAI-Lab/sparkDash`)
+- **Open-Source Weights Attribution**:
+  - [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (`https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4`)
+  - [`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent) (`https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent`)
+  - [`Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink`](https://huggingface.co/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink) (`https://huggingface.co/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink`)
+  - [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) (`https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4`) & [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
+  - [`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) (`https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`)

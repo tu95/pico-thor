@@ -84,4 +84,12 @@ git clone https://github.com/tu95/pico-thor.git && cd pico-thor
 ## 协议与致谢
 
 - License: [MIT](LICENSE)（第三方许可见 [`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES)）。
-- 致谢 [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) 与各开源权重作者（`RadixArk`、`dari-ai`、`meta-models`、`Merkyor`、`OpenUncensored`）。
+- **引擎与界面致谢**：
+  - 引擎架构参考：[`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4)（`https://github.com/Picom-code/pico-dgx-ds4`）
+  - Web 控制台灵感与改造来源：[`jesdga95/basalt`](https://github.com/jesdga95/basalt)（`https://github.com/jesdga95/basalt`）、[`MiaAI-Lab/sparkDash`](https://github.com/MiaAI-Lab/sparkDash)（`https://github.com/MiaAI-Lab/sparkDash`）
+- **开源权重致谢**：
+  - [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)（`https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4`）
+  - [`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)（`https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent`）
+  - [`Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink`](https://huggingface.co/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink)（`https://huggingface.co/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink`）
+  - [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)（`https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4`）与 [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
+  - [`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored)（`https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`）
