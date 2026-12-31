@@ -1,4 +1,4 @@
-// Comprehensive ASan+UBSan Security & Zero-Jitter WebUI Verification Suite for pico-thor v0.14.0.
+// Comprehensive ASan+UBSan Security & Zero-Jitter WebUI Verification Suite for pico-thor v0.14.1.
 // Tests all 8 security hardening classes against a live in-process C++20 PicoHttpServer:
 //   1. SHA-256 & length-hiding constant-time auth + 0600 O_NOFOLLOW key-file loader & PP=2 handshake
 //   2. Strict Content-Security-Policy, X-Frame-Options, nosniff, Referrer-Policy & CORS isolation
@@ -123,7 +123,7 @@ public:
     MockEngineRunner(std::string model_dir, int max_slots = 6) {
         info_.model_dir = std::move(model_dir);
         info_.alias = "qwen4-35b-a3b";
-        info_.version = "0.14.0-cpp";
+        info_.version = "0.14.1-cpp";
         info_.commit = "sec-audit";
         info_.max_slots = max_slots;
         info_.max_context = 262144;
@@ -822,7 +822,7 @@ int main(int argc, char** argv) {
         return run_demo_server(port, web_dir);
     }
 
-    std::printf("=== pico-thor v0.14.0 ASan+UBSan Security & WebUI Verification Suite ===\n");
+    std::printf("=== pico-thor v0.14.1 ASan+UBSan Security & WebUI Verification Suite ===\n");
     run_http_security_suite();
     std::printf("=== ALL 8 SECURITY & WEBUI TEST SUITES PASSED (0 ASan/UBSan findings) ===\n");
     return 0;

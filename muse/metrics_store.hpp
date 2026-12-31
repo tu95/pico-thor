@@ -25,7 +25,7 @@ using ojson = nlohmann::ordered_json;
 struct MuseEngineInfo {
     std::string model_dir;
     std::string alias          = "muse-glimmer-1.5-30b";
-    std::string version        = "0.14.0-cpp";
+    std::string version        = "0.14.1-cpp";
     std::string commit         = "sm110a-262k";
     int32_t     max_slots      = 4;
     int32_t     max_context    = 262144;

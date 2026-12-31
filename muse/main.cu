@@ -699,7 +699,7 @@ int main(int argc, char** argv) {
         muse_http::MuseEngineInfo einfo;
         einfo.model_dir     = model_dir;
         einfo.alias         = alias;
-        einfo.version       = "0.14.0-cpp";
+        einfo.version       = "0.14.1-cpp";
         einfo.commit        = "sm110a-262k";
         einfo.max_slots     = eng.max_slots();
         einfo.max_context   = eng.max_context();
@@ -722,7 +722,7 @@ int main(int argc, char** argv) {
         };
         metrics.start_sampler(poll_tel);
         metrics.log("srv", "info",
-                    "pico-muse 0.14.0-cpp ready on http://" + host + ":" + std::to_string(port) +
+                    "pico-muse 0.14.1-cpp ready on http://" + host + ":" + std::to_string(port) +
                     " (model=" + alias + ", slots=" + std::to_string(eng.max_slots()) +
                     "x" + std::to_string(eng.max_context()) +
                     ", dflash2=" + (eng.has_dflash() ? "ON" : "OFF") +
@@ -807,7 +807,7 @@ int main(int argc, char** argv) {
             cudaMemGetInfo(&free_b, &total_b);
             ojson j = {
                 {"status", "ok"},
-                {"version", "0.14.0-cpp"},
+                {"version", "0.14.1-cpp"},
                 {"engine", "pico-thor"},
                 {"model", alias},
                 {"api_key", key_mgr.enabled()},

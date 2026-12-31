@@ -4,7 +4,7 @@
   <b>简体中文</b> ·
   <a href="README.en.md">English</a> ·
   <a href="DEPLOY_AGENT.md">部署手册</a> ·
-  <a href="https://github.com/tu95/pico-thor/releases">Releases (v0.14.0)</a>
+  <a href="https://github.com/tu95/pico-thor/releases">Releases (v0.14.1)</a>
 </p>
 
 # pico-thor
