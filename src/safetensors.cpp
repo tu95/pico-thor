@@ -6,17 +6,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace pico {
 namespace {
@@ -133,10 +131,31 @@ bool pread_exact(int fd, void* buf, size_t n, uint64_t off) {
     size_t got = 0;
     while (got < n) {
         ssize_t r = ::pread(fd, dst + got, n - got, (off_t)(off + got));
-        if (r <= 0) return false;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
         got += (size_t)r;
     }
     return true;
+}
+
+ssize_t pread_full(int fd, void* buf, size_t n, uint64_t off) {
+    uint8_t* dst = static_cast<uint8_t*>(buf);
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = ::pread(fd, dst + got, n - got, (off_t)(off + got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            // On Linux O_DIRECT, a short read at EOF leaves (off + got) unaligned for the next call -> EINVAL.
+            // Preserve already-read bytes before EOF.
+            return (got > 0) ? (ssize_t)got : -1;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    return (ssize_t)got;
 }
 
 bool file_exists(const std::string& p) {
@@ -432,37 +451,78 @@ bool SafetensorsRepo::read_tensor_i64(const TensorEntry& t, std::vector<int64_t>
 // PleDiskReader: Zero-VRAM, Zero-Page-Cache Direct Safetensors PLE N-gram Lookup
 // ============================================================================
 struct PleDiskReader::IoPool {
-    static constexpr int kPoolWorkers = 11; // + caller thread = 12 parallel O_DIRECT I/O workers
-    std::mutex              dispatch_mu;
+    static constexpr int kPoolWorkers = 15; // + caller thread = up to 16 bounded persistent I/O workers
+
+    struct MissItem   { int64_t row; int32_t job; };
+    struct UniqueSpan { int64_t row; int32_t beg; int32_t end; };
+    struct PageJob {
+        int64_t  shard_id;
+        uint64_t aligned_off;
+        size_t   read_len;
+        int32_t  span_beg;
+        int32_t  span_end;
+    };
+    struct Scratch {
+        std::vector<int64_t>    rows;
+        std::vector<uint16_t*>  dsts;
+        std::vector<uint8_t>    is_miss;
+        std::vector<MissItem>   misses;
+        std::vector<UniqueSpan> spans;
+        std::vector<PageJob>    pages;
+        std::vector<uint8_t>    demand_fp8;
+        std::vector<uint8_t>    demand_ok;
+    };
+
+    struct ActiveJob {
+        const std::function<void()>* fn = nullptr;
+        int  max_helpers = 0;
+        int  started     = 0;
+        int  finished    = 0;
+        bool closed      = false;
+    };
+
     std::mutex              mu;
     std::condition_variable cv_work;
     std::condition_variable cv_done;
     std::vector<std::thread> threads;
-    const std::function<void()>* cur_fn = nullptr;
-    uint64_t gen = 0;
-    int      active_workers = 0;
-    int      done_workers   = 0;
-    bool     stop = false;
+    std::vector<ActiveJob*>  jobs;
+    bool stop = false;
+
+    std::mutex scratch_mu;
+    std::vector<std::unique_ptr<Scratch>> free_scratches;
 
     IoPool() {
         threads.reserve(kPoolWorkers);
         for (int i = 0; i < kPoolWorkers; ++i) {
-            threads.emplace_back([this, i]() {
-                uint64_t seen_gen = 0;
+            threads.emplace_back([this]() {
                 for (;;) {
-                    const std::function<void()>* fn = nullptr;
+                    ActiveJob* job = nullptr;
                     {
                         std::unique_lock<std::mutex> lk(mu);
-                        cv_work.wait(lk, [&]() { return stop || (gen != seen_gen && i < active_workers); });
+                        cv_work.wait(lk, [&]() {
+                            if (stop) return true;
+                            for (ActiveJob* j : jobs) {
+                                if (!j->closed && j->started < j->max_helpers) return true;
+                            }
+                            return false;
+                        });
                         if (stop) return;
-                        seen_gen = gen;
-                        fn = cur_fn;
+                        for (ActiveJob* j : jobs) {
+                            if (!j->closed && j->started < j->max_helpers) {
+                                ++j->started;
+                                job = j;
+                                break;
+                            }
+                        }
                     }
-                    if (fn) (*fn)();
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        if (++done_workers == active_workers) {
-                            cv_done.notify_one();
+                    if (job) {
+                        (*job->fn)();
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            ++job->finished;
+                            if (job->closed && job->finished == job->started) {
+                                cv_done.notify_all();
+                            }
                         }
                     }
                 }
@@ -481,30 +541,60 @@ struct PleDiskReader::IoPool {
         }
     }
 
-    bool try_run(int n_threads, const std::function<void()>& fn) {
-        std::unique_lock<std::mutex> dlk(dispatch_mu, std::try_to_lock);
-        if (!dlk.owns_lock()) return false;
-        const int nw = std::min(kPoolWorkers, std::max(0, n_threads - 1));
-        if (nw <= 0) {
+    void run(int n_threads, const std::function<void()>& fn) {
+        const int helpers = std::min(kPoolWorkers, std::max(0, n_threads - 1));
+        if (helpers <= 0) {
             fn();
-            return true;
+            return;
         }
+        ActiveJob job;
+        job.fn          = &fn;
+        job.max_helpers = helpers;
         {
             std::lock_guard<std::mutex> lk(mu);
-            cur_fn = &fn;
-            active_workers = nw;
-            done_workers = 0;
-            ++gen;
+            jobs.push_back(&job);
         }
         cv_work.notify_all();
         fn();
         {
             std::unique_lock<std::mutex> lk(mu);
-            cv_done.wait(lk, [&]() { return done_workers == active_workers; });
-            cur_fn = nullptr;
+            job.closed = true;
+            cv_done.wait(lk, [&]() { return job.finished == job.started; });
+            auto it = std::find(jobs.begin(), jobs.end(), &job);
+            if (it != jobs.end()) jobs.erase(it);
         }
-        return true;
     }
+
+    std::unique_ptr<Scratch> acquire_scratch() {
+        std::lock_guard<std::mutex> lk(scratch_mu);
+        if (!free_scratches.empty()) {
+            auto s = std::move(free_scratches.back());
+            free_scratches.pop_back();
+            return s;
+        }
+        return std::make_unique<Scratch>();
+    }
+
+    void release_scratch(std::unique_ptr<Scratch> s) {
+        if (!s) return;
+        // Keep persistent capacity for normal prefill chunks (<= 20480 tokens) to eliminate malloc/free churn.
+        std::lock_guard<std::mutex> lk(scratch_mu);
+        if (free_scratches.size() < 4) {
+            free_scratches.push_back(std::move(s));
+        }
+    }
+
+    struct ScratchGuard {
+        IoPool* pool = nullptr;
+        std::unique_ptr<Scratch> ptr;
+        explicit ScratchGuard(IoPool* p)
+            : pool(p), ptr(p ? p->acquire_scratch() : std::make_unique<Scratch>()) {}
+        ~ScratchGuard() {
+            if (pool && ptr) pool->release_scratch(std::move(ptr));
+        }
+        Scratch& operator*() const { return *ptr; }
+        Scratch* operator->() const { return ptr.get(); }
+    };
 };
 
 PleDiskReader::~PleDiskReader() {
@@ -517,18 +607,11 @@ PleDiskReader::~PleDiskReader() {
 
 void PleDiskReader::run_io_parallel(int n_tasks, int max_threads, const std::function<void()>& worker_fn) const {
     const int n_threads = std::min(max_threads, n_tasks);
-    if (n_threads <= 1) {
+    if (n_threads <= 1 || !io_pool_) {
         worker_fn();
         return;
     }
-    if (io_pool_ && io_pool_->try_run(n_threads, worker_fn)) {
-        return;
-    }
-    std::vector<std::thread> workers;
-    workers.reserve((size_t)(n_threads - 1));
-    for (int th = 1; th < n_threads; ++th) workers.emplace_back(worker_fn);
-    worker_fn();
-    for (auto& w : workers) w.join();
+    io_pool_->run(n_threads, worker_fn);
 }
 
 bool PleDiskReader::init(const SafetensorsRepo& repo, std::string& err) {
@@ -807,13 +890,13 @@ void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
                                 uint16_t* out_bf16) const {
     if (T <= 0) return;
     const int total_reads = T * 16;
-    std::vector<int64_t> rows((size_t)total_reads);
-    compute_ngram_rows(prev_tokens, input_ids, T, rows.data());
     const bool use_cache = (cache_sets_ > 0);
 
-    // Fast small-T path (decode/verify T <= 16): single-thread cache-hit fast path first (zero OpenMP overhead,
-    // zero thread contention with concurrent background prefill PLE prefetch!), then parallel pread for misses only.
+    // Fast small-T path (decode/verify T <= 16): zero heap allocation, single-thread cache-hit fast path,
+    // then bounded IoPool pread for misses only.
     if (T <= 16) {
+        int64_t rows[256];
+        compute_ngram_rows(prev_tokens, input_ids, T, rows);
         int miss_jobs[256];
         int n_miss = 0;
         if (use_cache) {
@@ -847,7 +930,7 @@ void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
                 const uint64_t aligned_off = byte_off & ~4095ull;
                 const uint64_t in_off      = byte_off - aligned_off;
                 const size_t read_len      = ((in_off + 128ull) > 4096ull) ? 8192ull : 4096ull;
-                ssize_t r = ::pread(fd, bounce, read_len, (off_t)aligned_off);
+                ssize_t r = pread_full(fd, bounce, read_len, aligned_off);
                 const uint8_t* src_fp8 = nullptr;
                 if (r < (ssize_t)(in_off + 128ull)) {
                     std::memset(bounce, 0, 128);
@@ -864,39 +947,53 @@ void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
         return;
     }
 
-    // Prefill path (T > 16):
-    //   1) Parallel 2-way cache probe (fills hits immediately)
-    //   2) Deduplicate & sort misses by global_row
-    //   3) Coalesce misses falling on the SAME 4 KiB/8 KiB aligned NVMe page into 1 pread!
-    //   4) 64-thread pread + scatter-dequant + non-polluting 32-row page backfill!
-    std::vector<uint8_t> is_miss((size_t)total_reads, 1);
+    // Prefill path (T > 16): reuses persistent IoPool + scratch vectors (zero OpenMP / ephemeral thread storms!).
+    IoPool::ScratchGuard scr(io_pool_);
+    auto& rows    = scr->rows;
+    auto& is_miss = scr->is_miss;
+    auto& misses  = scr->misses;
+    auto& spans   = scr->spans;
+    auto& pages   = scr->pages;
+    rows.resize((size_t)total_reads);
+    compute_ngram_rows(prev_tokens, input_ids, T, rows.data());
+
+    is_miss.assign((size_t)total_reads, 1);
     if (use_cache) {
-        #pragma omp parallel for num_threads(4) schedule(static)
-        for (int job = 0; job < total_reads; ++job) {
+        constexpr int kProbeChunk = 512;
+        const int n_pchunks = (total_reads + kProbeChunk - 1) / kProbeChunk;
+        std::atomic<int> next_pc{0};
+        auto probe_fn = [&]() {
             uint8_t local_fp8[128];
-            if (cache_probe(rows[job], local_fp8)) {
-                is_miss[job] = 0;
-                uint16_t* dst = out_bf16 + (size_t)job * 128;
-                for (int d = 0; d < 128; ++d) dst[d] = fp8_to_bf16_lut_[local_fp8[d]];
+            for (;;) {
+                const int pc = next_pc.fetch_add(1, std::memory_order_relaxed);
+                if (pc >= n_pchunks) break;
+                const int j0 = pc * kProbeChunk;
+                const int j1 = std::min(j0 + kProbeChunk, total_reads);
+                for (int job = j0; job < j1; ++job) {
+                    if (cache_probe(rows[job], local_fp8)) {
+                        is_miss[job] = 0;
+                        uint16_t* dst = out_bf16 + (size_t)job * 128;
+                        for (int d = 0; d < 128; ++d) dst[d] = fp8_to_bf16_lut_[local_fp8[d]];
+                    }
+                }
             }
-        }
+        };
+        run_io_parallel(n_pchunks, 4, probe_fn);
     }
 
-    struct MissItem { int64_t row; int32_t job; };
-    std::vector<MissItem> misses;
-    misses.reserve((size_t)total_reads);
+    misses.clear();
+    if (misses.capacity() < (size_t)total_reads) misses.reserve((size_t)total_reads);
     for (int job = 0; job < total_reads; ++job) {
         if (is_miss[job]) misses.push_back({rows[job], job});
     }
     if (misses.empty()) return;
 
-    std::sort(misses.begin(), misses.end(), [](const MissItem& a, const MissItem& b) {
+    std::sort(misses.begin(), misses.end(), [](const IoPool::MissItem& a, const IoPool::MissItem& b) {
         return a.row < b.row;
     });
 
-    struct UniqueSpan { int64_t row; int32_t beg; int32_t end; };
-    std::vector<UniqueSpan> spans;
-    spans.reserve(misses.size());
+    spans.clear();
+    if (spans.capacity() < misses.size()) spans.reserve(misses.size());
     for (int32_t i = 0; i < (int32_t)misses.size(); ) {
         int32_t j = i + 1;
         while (j < (int32_t)misses.size() && misses[j].row == misses[i].row) ++j;
@@ -904,16 +1001,8 @@ void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
         i = j;
     }
 
-    // Coalesce sorted unique spans sharing the same 4 KiB/8 KiB page in the same shard!
-    struct PageJob {
-        int64_t  shard_id;
-        uint64_t aligned_off;
-        size_t   read_len;
-        int32_t  span_beg;
-        int32_t  span_end;
-    };
-    std::vector<PageJob> pages;
-    pages.reserve(spans.size());
+    pages.clear();
+    if (pages.capacity() < spans.size()) pages.reserve(spans.size());
     for (int32_t u = 0; u < (int32_t)spans.size(); ) {
         const int64_t sid = spans[u].row / shard_rows_;
         const int64_t lr  = spans[u].row % shard_rows_;
@@ -936,21 +1025,20 @@ void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
     const int n_pages = (int)pages.size();
     static const int ple_max_thr = []() {
         const char* e = std::getenv("PICO_PLE_THREADS");
-        return e ? std::max(1, std::atoi(e)) : 8; // 8 blocking std::thread pread (0% GOMP spin & 0 CPU contention w/ GPU!)
+        return e ? std::max(1, std::atoi(e)) : 8;
     }();
     static const int ple_c0_thr = []() {
         const char* e = std::getenv("PICO_PLE_C0_THREADS");
-        return e ? std::max(1, std::atoi(e)) : 32; // Higher QD for synchronous Chunk-0 (T<=4096) while GPU waits
+        return e ? std::max(1, std::atoi(e)) : 16;
     }();
     const bool do_backfill = use_cache && (T < 256);
-    std::vector<uint8_t> demand_fp8;
-    std::vector<uint8_t> demand_ok;
+    auto& demand_fp8 = scr->demand_fp8;
+    auto& demand_ok  = scr->demand_ok;
     if (use_cache && !do_backfill) {
         demand_fp8.resize(spans.size() * 128ull);
         demand_ok.assign(spans.size(), 0);
     }
     const int target_thr = do_backfill ? 8 : ((ple_c0_thr > 0 && T <= 4096) ? ple_c0_thr : ple_max_thr);
-    const int n_threads = std::min(target_thr, n_pages);
     std::atomic<int> next_p{0};
     auto worker_fn = [&]() {
         alignas(4096) uint8_t bounce[8192];
@@ -960,10 +1048,10 @@ void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
             if (p0 >= n_pages) break;
             const int p1 = std::min(p0 + 4, n_pages);
             for (int p = p0; p < p1; ++p) {
-                const PageJob& pj = pages[p];
+                const IoPool::PageJob& pj = pages[p];
                 const ShardLoc& loc = shards_[pj.shard_id];
                 const int fd = fds_[loc.fd_idx];
-                ssize_t r = ::pread(fd, bounce, pj.read_len, (off_t)pj.aligned_off);
+                ssize_t r = pread_full(fd, bounce, pj.read_len, pj.aligned_off);
 
                 for (int32_t u = pj.span_beg; u < pj.span_end; ++u) {
                     const int64_t gr = spans[u].row;
@@ -994,21 +1082,24 @@ void PleDiskReader::lookup_bf16(const int32_t prev_tokens[2],
             }
         }
     };
-    if (n_threads <= 1) {
-        worker_fn();
-    } else {
-        std::vector<std::thread> workers;
-        workers.reserve((size_t)(n_threads - 1));
-        for (int th = 1; th < n_threads; ++th) workers.emplace_back(worker_fn);
-        worker_fn();
-        for (auto& w : workers) w.join();
-    }
+    run_io_parallel(n_pages, target_thr, worker_fn);
     if (use_cache && !do_backfill) {
         const int n_sp = (int)spans.size();
-        #pragma omp parallel for num_threads(8) schedule(static)
-        for (int u = 0; u < n_sp; ++u) {
-            if (demand_ok[u]) cache_insert(spans[u].row, demand_fp8.data() + (size_t)u * 128ull, /*is_demand=*/true);
-        }
+        constexpr int kInsChunk = 512;
+        const int n_ichunks = (n_sp + kInsChunk - 1) / kInsChunk;
+        std::atomic<int> next_ic{0};
+        auto ins_fn = [&]() {
+            for (;;) {
+                const int ic = next_ic.fetch_add(1, std::memory_order_relaxed);
+                if (ic >= n_ichunks) break;
+                const int u0 = ic * kInsChunk;
+                const int u1 = std::min(u0 + kInsChunk, n_sp);
+                for (int u = u0; u < u1; ++u) {
+                    if (demand_ok[u]) cache_insert(spans[u].row, demand_fp8.data() + (size_t)u * 128ull, /*is_demand=*/true);
+                }
+            }
+        };
+        run_io_parallel(n_ichunks, 8, ins_fn);
     }
 }
 
@@ -1024,7 +1115,13 @@ void PleDiskReader::lookup_bf16_batch(int B,
     }
     const int T_tot = B * blk;
     const int total_reads = T_tot * 16;
-    std::vector<int64_t> rows((size_t)total_reads);
+    IoPool::ScratchGuard scr(io_pool_);
+    auto& rows    = scr->rows;
+    auto& is_miss = scr->is_miss;
+    auto& misses  = scr->misses;
+    auto& spans   = scr->spans;
+    auto& pages   = scr->pages;
+    rows.resize((size_t)total_reads);
     for (int b = 0; b < B; ++b) {
         compute_ngram_rows(prev_tokens[b],
                            input_ids_flat + (size_t)b * blk,
@@ -1033,7 +1130,7 @@ void PleDiskReader::lookup_bf16_batch(int B,
     }
 
     const bool use_cache = (cache_sets_ > 0);
-    std::vector<uint8_t> is_miss((size_t)total_reads, 1);
+    is_miss.assign((size_t)total_reads, 1);
     if (use_cache) {
         for (int job = 0; job < total_reads; ++job) {
             uint8_t local_fp8[128];
@@ -1045,21 +1142,19 @@ void PleDiskReader::lookup_bf16_batch(int B,
         }
     }
 
-    struct MissItem { int64_t row; int32_t job; };
-    std::vector<MissItem> misses;
-    misses.reserve((size_t)total_reads);
+    misses.clear();
+    if (misses.capacity() < (size_t)total_reads) misses.reserve((size_t)total_reads);
     for (int job = 0; job < total_reads; ++job) {
         if (is_miss[job]) misses.push_back({rows[job], job});
     }
     if (misses.empty()) return;
 
-    std::sort(misses.begin(), misses.end(), [](const MissItem& a, const MissItem& b) {
+    std::sort(misses.begin(), misses.end(), [](const IoPool::MissItem& a, const IoPool::MissItem& b) {
         return a.row < b.row;
     });
 
-    struct UniqueSpan { int64_t row; int32_t beg; int32_t end; };
-    std::vector<UniqueSpan> spans;
-    spans.reserve(misses.size());
+    spans.clear();
+    if (spans.capacity() < misses.size()) spans.reserve(misses.size());
     for (int32_t i = 0; i < (int32_t)misses.size(); ) {
         int32_t j = i + 1;
         while (j < (int32_t)misses.size() && misses[j].row == misses[i].row) ++j;
@@ -1067,15 +1162,8 @@ void PleDiskReader::lookup_bf16_batch(int B,
         i = j;
     }
 
-    struct PageJob {
-        int64_t  shard_id;
-        uint64_t aligned_off;
-        size_t   read_len;
-        int32_t  span_beg;
-        int32_t  span_end;
-    };
-    std::vector<PageJob> pages;
-    pages.reserve(spans.size());
+    pages.clear();
+    if (pages.capacity() < spans.size()) pages.reserve(spans.size());
     for (int32_t u = 0; u < (int32_t)spans.size(); ) {
         const int64_t sid = spans[u].row / shard_rows_;
         const int64_t lr  = spans[u].row % shard_rows_;
@@ -1103,10 +1191,10 @@ void PleDiskReader::lookup_bf16_batch(int B,
         for (;;) {
             const int p = next_p.fetch_add(1, std::memory_order_relaxed);
             if (p >= n_pages) break;
-            const PageJob& pj = pages[p];
+            const IoPool::PageJob& pj = pages[p];
             const ShardLoc& loc = shards_[pj.shard_id];
             const int fd = fds_[loc.fd_idx];
-            ssize_t r = ::pread(fd, bounce, pj.read_len, (off_t)pj.aligned_off);
+            ssize_t r = pread_full(fd, bounce, pj.read_len, pj.aligned_off);
 
             for (int32_t u = pj.span_beg; u < pj.span_end; ++u) {
                 const int64_t gr = spans[u].row;
@@ -1140,7 +1228,13 @@ void PleDiskReader::lookup_bf16_tree_batch(int B,
     if (B <= 0 || tree_N <= 0) return;
     const int T_tot = B * tree_N;
     const int total_reads = T_tot * 16;
-    std::vector<int64_t> rows((size_t)total_reads);
+    IoPool::ScratchGuard scr(io_pool_);
+    auto& rows    = scr->rows;
+    auto& is_miss = scr->is_miss;
+    auto& misses  = scr->misses;
+    auto& spans   = scr->spans;
+    auto& pages   = scr->pages;
+    rows.resize((size_t)total_reads);
     for (int b = 0; b < B; ++b) {
         compute_ngram_rows_tree(prev_tokens[b],
                                 tree_tokens_flat + (size_t)b * tree_N,
@@ -1150,7 +1244,7 @@ void PleDiskReader::lookup_bf16_tree_batch(int B,
     }
 
     const bool use_cache = (cache_sets_ > 0);
-    std::vector<uint8_t> is_miss((size_t)total_reads, 1);
+    is_miss.assign((size_t)total_reads, 1);
     if (use_cache) {
         for (int job = 0; job < total_reads; ++job) {
             uint8_t local_fp8[128];
@@ -1162,21 +1256,19 @@ void PleDiskReader::lookup_bf16_tree_batch(int B,
         }
     }
 
-    struct MissItem { int64_t row; int32_t job; };
-    std::vector<MissItem> misses;
-    misses.reserve((size_t)total_reads);
+    misses.clear();
+    if (misses.capacity() < (size_t)total_reads) misses.reserve((size_t)total_reads);
     for (int job = 0; job < total_reads; ++job) {
         if (is_miss[job]) misses.push_back({rows[job], job});
     }
     if (misses.empty()) return;
 
-    std::sort(misses.begin(), misses.end(), [](const MissItem& a, const MissItem& b) {
+    std::sort(misses.begin(), misses.end(), [](const IoPool::MissItem& a, const IoPool::MissItem& b) {
         return a.row < b.row;
     });
 
-    struct UniqueSpan { int64_t row; int32_t beg; int32_t end; };
-    std::vector<UniqueSpan> spans;
-    spans.reserve(misses.size());
+    spans.clear();
+    if (spans.capacity() < misses.size()) spans.reserve(misses.size());
     for (int32_t i = 0; i < (int32_t)misses.size(); ) {
         int32_t j = i + 1;
         while (j < (int32_t)misses.size() && misses[j].row == misses[i].row) ++j;
@@ -1184,15 +1276,8 @@ void PleDiskReader::lookup_bf16_tree_batch(int B,
         i = j;
     }
 
-    struct PageJob {
-        int64_t  shard_id;
-        uint64_t aligned_off;
-        size_t   read_len;
-        int32_t  span_beg;
-        int32_t  span_end;
-    };
-    std::vector<PageJob> pages;
-    pages.reserve(spans.size());
+    pages.clear();
+    if (pages.capacity() < spans.size()) pages.reserve(spans.size());
     for (int32_t u = 0; u < (int32_t)spans.size(); ) {
         const int64_t sid = spans[u].row / shard_rows_;
         const int64_t lr  = spans[u].row % shard_rows_;
@@ -1220,10 +1305,10 @@ void PleDiskReader::lookup_bf16_tree_batch(int B,
         for (;;) {
             const int p = next_p.fetch_add(1, std::memory_order_relaxed);
             if (p >= n_pages) break;
-            const PageJob& pj = pages[p];
+            const IoPool::PageJob& pj = pages[p];
             const ShardLoc& loc = shards_[pj.shard_id];
             const int fd = fds_[loc.fd_idx];
-            ssize_t r = ::pread(fd, bounce, pj.read_len, (off_t)pj.aligned_off);
+            ssize_t r = pread_full(fd, bounce, pj.read_len, pj.aligned_off);
 
             for (int32_t u = pj.span_beg; u < pj.span_end; ++u) {
                 const int64_t gr = spans[u].row;
@@ -1308,7 +1393,7 @@ void PleDiskReader::warm_cache_roots(int B,
             const PageJob& pj = pages[p];
             const ShardLoc& loc = shards_[pj.shard_id];
             const int fd = fds_[loc.fd_idx];
-            ssize_t r = ::pread(fd, bounce, pj.read_len, (off_t)pj.aligned_off);
+            ssize_t r = pread_full(fd, bounce, pj.read_len, pj.aligned_off);
             for (int u = pj.u_beg; u < pj.u_end; ++u) {
                 const int64_t gr = miss_rows[u];
                 const int64_t lr = gr % shard_rows_;
@@ -1331,8 +1416,15 @@ void PleDiskReader::lookup_bf16_varlen(const VarlenSlice* slices, int n_slices) 
     if (T_tot <= 0) return;
 
     const int total_reads = T_tot * 16;
-    std::vector<int64_t>   rows((size_t)total_reads);
-    std::vector<uint16_t*> dsts((size_t)total_reads);
+    IoPool::ScratchGuard scr(io_pool_);
+    auto& rows    = scr->rows;
+    auto& dsts    = scr->dsts;
+    auto& is_miss = scr->is_miss;
+    auto& misses  = scr->misses;
+    auto& spans   = scr->spans;
+    auto& pages   = scr->pages;
+    rows.resize((size_t)total_reads);
+    dsts.resize((size_t)total_reads);
     int job_cur = 0;
     for (int i = 0; i < n_slices; ++i) {
         const VarlenSlice& sl = slices[i];
@@ -1350,7 +1442,7 @@ void PleDiskReader::lookup_bf16_varlen(const VarlenSlice* slices, int n_slices) 
     }
 
     const bool use_cache = (cache_sets_ > 0);
-    std::vector<uint8_t> is_miss((size_t)total_reads, 1);
+    is_miss.assign((size_t)total_reads, 1);
     if (use_cache) {
         if (T_tot <= 32) {
             uint8_t local_fp8[128];
@@ -1362,33 +1454,42 @@ void PleDiskReader::lookup_bf16_varlen(const VarlenSlice* slices, int n_slices) 
                 }
             }
         } else {
-            #pragma omp parallel for num_threads(8) schedule(static)
-            for (int job = 0; job < total_reads; ++job) {
+            constexpr int kProbeChunk = 512;
+            const int n_pchunks = (total_reads + kProbeChunk - 1) / kProbeChunk;
+            std::atomic<int> next_pc{0};
+            auto probe_fn = [&]() {
                 uint8_t local_fp8[128];
-                if (cache_probe(rows[job], local_fp8)) {
-                    uint16_t* dst = dsts[job];
-                    for (int d = 0; d < 128; ++d) dst[d] = fp8_to_bf16_lut_[local_fp8[d]];
-                    is_miss[job] = 0;
+                for (;;) {
+                    const int pc = next_pc.fetch_add(1, std::memory_order_relaxed);
+                    if (pc >= n_pchunks) break;
+                    const int j0 = pc * kProbeChunk;
+                    const int j1 = std::min(j0 + kProbeChunk, total_reads);
+                    for (int job = j0; job < j1; ++job) {
+                        if (cache_probe(rows[job], local_fp8)) {
+                            uint16_t* dst = dsts[job];
+                            for (int d = 0; d < 128; ++d) dst[d] = fp8_to_bf16_lut_[local_fp8[d]];
+                            is_miss[job] = 0;
+                        }
+                    }
                 }
-            }
+            };
+            run_io_parallel(n_pchunks, 8, probe_fn);
         }
     }
 
-    struct MissItem { int64_t row; int32_t job; };
-    std::vector<MissItem> misses;
-    misses.reserve((size_t)total_reads);
+    misses.clear();
+    if (misses.capacity() < (size_t)total_reads) misses.reserve((size_t)total_reads);
     for (int job = 0; job < total_reads; ++job) {
         if (is_miss[job]) misses.push_back({rows[job], job});
     }
     if (misses.empty()) return;
 
-    std::sort(misses.begin(), misses.end(), [](const MissItem& a, const MissItem& b) {
+    std::sort(misses.begin(), misses.end(), [](const IoPool::MissItem& a, const IoPool::MissItem& b) {
         return a.row < b.row;
     });
 
-    struct UniqueSpan { int64_t row; int32_t beg; int32_t end; };
-    std::vector<UniqueSpan> spans;
-    spans.reserve(misses.size());
+    spans.clear();
+    if (spans.capacity() < misses.size()) spans.reserve(misses.size());
     for (int32_t i = 0; i < (int32_t)misses.size(); ) {
         int32_t j = i + 1;
         while (j < (int32_t)misses.size() && misses[j].row == misses[i].row) ++j;
@@ -1396,15 +1497,8 @@ void PleDiskReader::lookup_bf16_varlen(const VarlenSlice* slices, int n_slices) 
         i = j;
     }
 
-    struct PageJob {
-        int64_t  shard_id;
-        uint64_t aligned_off;
-        size_t   read_len;
-        int32_t  span_beg;
-        int32_t  span_end;
-    };
-    std::vector<PageJob> pages;
-    pages.reserve(spans.size());
+    pages.clear();
+    if (pages.capacity() < spans.size()) pages.reserve(spans.size());
     for (int32_t u = 0; u < (int32_t)spans.size(); ) {
         const int64_t sid = spans[u].row / shard_rows_;
         const int64_t lr  = spans[u].row % shard_rows_;
@@ -1427,21 +1521,20 @@ void PleDiskReader::lookup_bf16_varlen(const VarlenSlice* slices, int n_slices) 
     const int n_pages = (int)pages.size();
     static const int ple_c0_thr = []() {
         const char* e = std::getenv("PICO_PLE_C0_THREADS");
-        return e ? std::max(1, std::atoi(e)) : 32;
+        return e ? std::max(1, std::atoi(e)) : 16;
     }();
     static const int ple_max_thr = []() {
         const char* e = std::getenv("PICO_PLE_THREADS");
         return e ? std::max(1, std::atoi(e)) : 8;
     }();
     const bool do_backfill = use_cache && (T_tot < 256);
-    std::vector<uint8_t> demand_fp8;
-    std::vector<uint8_t> demand_ok;
+    auto& demand_fp8 = scr->demand_fp8;
+    auto& demand_ok  = scr->demand_ok;
     if (use_cache && !do_backfill) {
         demand_fp8.resize(spans.size() * 128ull);
         demand_ok.assign(spans.size(), 0);
     }
     const int target_thr = do_backfill ? 8 : ((ple_c0_thr > 0 && T_tot <= 6144) ? ple_c0_thr : ple_max_thr);
-    const int n_threads  = std::min(target_thr, n_pages);
     std::atomic<int> next_p{0};
     auto worker_fn = [&]() {
         alignas(4096) uint8_t bounce[8192];
@@ -1451,10 +1544,10 @@ void PleDiskReader::lookup_bf16_varlen(const VarlenSlice* slices, int n_slices) 
             if (p0 >= n_pages) break;
             const int p1 = std::min(p0 + 4, n_pages);
             for (int p = p0; p < p1; ++p) {
-                const PageJob& pj = pages[p];
+                const IoPool::PageJob& pj = pages[p];
                 const ShardLoc& loc = shards_[pj.shard_id];
                 const int fd = fds_[loc.fd_idx];
-                ssize_t r = ::pread(fd, bounce, pj.read_len, (off_t)pj.aligned_off);
+                ssize_t r = pread_full(fd, bounce, pj.read_len, pj.aligned_off);
                 for (int32_t u = pj.span_beg; u < pj.span_end; ++u) {
                     const int64_t gr = spans[u].row;
                     const int64_t lr = gr % shard_rows_;
@@ -1484,21 +1577,24 @@ void PleDiskReader::lookup_bf16_varlen(const VarlenSlice* slices, int n_slices) 
             }
         }
     };
-    if (n_threads <= 1) {
-        worker_fn();
-    } else {
-        std::vector<std::thread> workers;
-        workers.reserve((size_t)(n_threads - 1));
-        for (int th = 1; th < n_threads; ++th) workers.emplace_back(worker_fn);
-        worker_fn();
-        for (auto& w : workers) w.join();
-    }
+    run_io_parallel(n_pages, target_thr, worker_fn);
     if (use_cache && !do_backfill) {
         const int n_sp = (int)spans.size();
-        #pragma omp parallel for num_threads(8) schedule(static)
-        for (int u = 0; u < n_sp; ++u) {
-            if (demand_ok[u]) cache_insert(spans[u].row, demand_fp8.data() + (size_t)u * 128ull, /*is_demand=*/true);
-        }
+        constexpr int kInsChunk = 512;
+        const int n_ichunks = (n_sp + kInsChunk - 1) / kInsChunk;
+        std::atomic<int> next_ic{0};
+        auto ins_fn = [&]() {
+            for (;;) {
+                const int ic = next_ic.fetch_add(1, std::memory_order_relaxed);
+                if (ic >= n_ichunks) break;
+                const int u0 = ic * kInsChunk;
+                const int u1 = std::min(u0 + kInsChunk, n_sp);
+                for (int u = u0; u < u1; ++u) {
+                    if (demand_ok[u]) cache_insert(spans[u].row, demand_fp8.data() + (size_t)u * 128ull, /*is_demand=*/true);
+                }
+            }
+        };
+        run_io_parallel(n_ichunks, 8, ins_fn);
     }
 }
 

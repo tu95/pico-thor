@@ -317,10 +317,13 @@ private:
     // Request Monitor ring buffer
     static constexpr size_t kMaxMonitorRecords = 100;
     static constexpr size_t kMaxMonitorChars = 131072;
+    static constexpr size_t kMaxMonitorToolCalls = 16;
+    static constexpr size_t kMaxMonitorToolCallArgChars = 16384;
     mutable std::mutex mon_mu_;
     std::deque<MonitorRecord> mon_records_;
 
     // Background 1 Hz sampler thread
+    std::mutex sampler_lifecycle_mu_;
     std::atomic<bool> sampler_stop_{false};
     std::thread sampler_thread_;
 };

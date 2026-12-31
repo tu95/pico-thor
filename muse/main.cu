@@ -18,11 +18,15 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -34,10 +38,19 @@ using muse::MuseChannelParser;
 namespace {
 
 std::atomic<bool> g_stop{false};
-httplib::Server* g_svr = nullptr;
+volatile sig_atomic_t g_sig_received = 0;
 void on_sig(int) {
-    g_stop.store(true);
-    if (g_svr) g_svr->stop();
+    // Strictly async-signal-safe: watcher thread handles svr.stop() and active request cancellation
+    g_sig_received = 1;
+}
+
+struct SseCleanupState {
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> mon_finished{false};
+};
+
+inline void release_request_body(const httplib::Request& req) {
+    std::string().swap(const_cast<std::string&>(req.body));
 }
 
 template <typename T, typename J>
@@ -225,7 +238,7 @@ bool build_multimodal_prompt(const json& msgs,
                     return false;
                 }
                 muse::PreprocessedImage pi;
-                if (!muse::MuseVisionEncoder::preprocess_image_url_or_path(src, pi, err, allow_local_file)) {
+                if (!muse::MuseVisionEncoder::preprocess_image_url_or_path(src, pi, err, muse::kVisMaxImageTokens, allow_local_file)) {
                     return false;
                 }
                 out_images.push_back(std::move(pi));
@@ -262,6 +275,12 @@ bool build_multimodal_prompt(const json& msgs,
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef __GLIBC__
+    // Bound glibc malloc arenas and return large transient allocations (>128 KiB) via mmap
+    mallopt(M_ARENA_MAX, 2);
+    mallopt(M_MMAP_THRESHOLD, 131072);
+    mallopt(M_TRIM_THRESHOLD, 131072);
+#endif
     std::string model_dir;
     std::string draft_dir;
     std::string web_dir;
@@ -713,7 +732,8 @@ int main(int argc, char** argv) {
         httplib::Server svr;
         svr.set_payload_max_length(pico_sec::configured_max_body_bytes());
         svr.new_task_queue = [&eng] {
-            return new httplib::ThreadPool(static_cast<size_t>(std::max(20, eng.max_slots() * 4 + 12)));
+            const size_t n_threads = static_cast<size_t>(std::clamp(eng.max_slots() * 4 + 8, 12, 32));
+            return new httplib::ThreadPool(n_threads, 128);
         };
         svr.set_tcp_nodelay(true);
         // Keep-alive timeout (180s) exceeds typical Go reverse-proxy IdleConnTimeout (90s)
@@ -721,7 +741,6 @@ int main(int argc, char** argv) {
         svr.set_keep_alive_timeout(180);
         svr.set_read_timeout(60, 0);
         svr.set_write_timeout(600, 0);
-        g_svr = &svr;
 
         std::atomic<uint64_t> req_counter{0};
         std::atomic<uint64_t> tc_counter{0};
@@ -1200,10 +1219,21 @@ int main(int argc, char** argv) {
             pico_sec::add_security_headers(res, cors_origin);
             res.set_header("Cache-Control", "no-cache");
             res.set_header("X-Accel-Buffering", "no");
+            auto bench_released = std::make_shared<std::atomic<bool>>(false);
+            auto bench_cancel   = std::make_shared<std::atomic<bool>>(false);
             res.set_chunked_content_provider("text/event-stream; charset=utf-8",
-                [&eng, &tok, &metrics, &bench_busy, &req_counter,
+                [&eng, &tok, &metrics, &bench_busy, &req_counter, bench_released, bench_cancel,
                  mode, ptype, b_max_tok, start_ctx, b_temp, flush_c, b_eff, conc_list, sz_list](size_t, httplib::DataSink& sink) -> bool {
-                    struct Guard { std::atomic<bool>& f; ~Guard() { f.store(false); } } guard{bench_busy};
+                    struct Guard {
+                        std::atomic<bool>& f;
+                        std::shared_ptr<std::atomic<bool>> rel;
+                        ~Guard() {
+                            if (!rel->exchange(true, std::memory_order_acq_rel)) f.store(false, std::memory_order_release);
+                        }
+                    } guard{bench_busy, bench_released};
+                    auto stop_now = [&]() {
+                        return g_stop.load(std::memory_order_acquire) || bench_cancel->load(std::memory_order_acquire);
+                    };
                     auto sse_ev = [&](const char* ev, const ojson& d) -> bool {
                         std::string s = std::string("event: ") + ev + "\ndata: " +
                                         d.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
@@ -1212,7 +1242,7 @@ int main(int argc, char** argv) {
                     const std::string run_id = std::to_string(++req_counter);
 
                     if (mode == "prefill") {
-                        for (size_t i = 0; i < sz_list.size() && !g_stop.load(); ++i) {
+                        for (size_t i = 0; i < sz_list.size() && !stop_now(); ++i) {
                             const int32_t sz = sz_list[i];
                             const int32_t eff_sz = std::max<int32_t>(128, std::min<int32_t>(sz, eng.max_context() - 256));
                             const std::string lbl = bench_fmt_size(sz);
@@ -1237,7 +1267,7 @@ int main(int argc, char** argv) {
                             gp.path = "/api/bench:prefill";
                             muse::GenStats st;
                             auto t0 = std::chrono::steady_clock::now();
-                            eng.generate(pids, gp, st, [&](int32_t) { trk.on_token(); return !g_stop.load(); });
+                            eng.generate(pids, gp, st, [&](int32_t) { trk.on_token(); return !stop_now(); });
                             double ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                             trk.record_complete(to_end_stats(st), (int32_t)pids.size(), st.finish_reason, "bp_" + run_id + "_" + lbl);
 
@@ -1256,7 +1286,7 @@ int main(int argc, char** argv) {
                                 })) return false;
                         }
                     } else {
-                        for (size_t wi = 0; wi < conc_list.size() && !g_stop.load(); ++wi) {
+                        for (size_t wi = 0; wi < conc_list.size() && !stop_now(); ++wi) {
                             const int c = conc_list[wi];
                             const std::string lbl = "\xC3\x97" + std::to_string(c);
                             const int base_pct = static_cast<int>((wi * 100) / conc_list.size());
@@ -1306,7 +1336,7 @@ int main(int argc, char** argv) {
                                             outs[(size_t)s].ttft_ms = std::chrono::duration<double, std::milli>(now - t_sub).count();
                                         }
                                         trk.on_token();
-                                        return !g_stop.load();
+                                        return !stop_now();
                                     });
                                     outs[(size_t)s].t_end = std::chrono::steady_clock::now();
                                     if (!outs[(size_t)s].has_first) outs[(size_t)s].t_first = outs[(size_t)s].t_end;
@@ -1358,6 +1388,12 @@ int main(int argc, char** argv) {
                     (void)sse_ev("done", ojson{{"status", "completed"}, {"error", nullptr}});
                     sink.done();
                     return true;
+                },
+                [&bench_busy, bench_released, bench_cancel](bool) {
+                    bench_cancel->store(true, std::memory_order_release);
+                    if (!bench_released->exchange(true, std::memory_order_acq_rel)) {
+                        bench_busy.store(false, std::memory_order_release);
+                    }
                 });
         });
 
@@ -1493,18 +1529,18 @@ int main(int argc, char** argv) {
             pico_sec::add_agent_cors_headers(res);
             if (!check_auth(req, res, false, true)) return;
             json body;
-            ojson obody;
             try {
-                body  = json::parse(req.body);
-                obody = ojson::parse(req.body);
+                body = json::parse(req.body);
             } catch (const std::exception& e) {
+                release_request_body(req);
                 metrics.record_non_inference_error("/v1/completions", "invalid_json");
                 res.status = 400;
                 res.set_content(json({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}).dump(), "application/json; charset=utf-8");
                 return;
             }
+            release_request_body(req);
             const bool stream = jget<bool>(body, "stream", false);
-            const std::string mon_id = metrics.monitor_begin("/v1/completions", jget<std::string>(body, "model", alias), obody, stream);
+            const std::string mon_id = metrics.monitor_begin("/v1/completions", jget<std::string>(body, "model", alias), body, stream);
             std::vector<int32_t> prompt_ids;
             if (body.contains("prompt") && body["prompt"].is_array() && !body["prompt"].empty() && body["prompt"][0].is_number_integer()) {
                 if (body["prompt"].size() > static_cast<size_t>(eng.max_context())) {
@@ -1563,10 +1599,14 @@ int main(int argc, char** argv) {
                 std::chrono::system_clock::now().time_since_epoch()).count();
 
             if (!stream) {
+                body = json{};
                 muse_http::RequestTracker trk(metrics, "/v1/completions", "completions", false);
                 trk.on_engine_start();
                 muse::GenStats st;
-                auto out_ids = eng.generate(prompt_ids, gp, st, [&](int32_t) { trk.on_token(); return true; });
+                auto out_ids = eng.generate(prompt_ids, gp, st, [&](int32_t) {
+                    trk.on_token();
+                    return !g_stop.load(std::memory_order_acquire);
+                });
                 std::string text = tok.decode(out_ids, true);
                 trk.record_complete(to_end_stats(st), (int32_t)prompt_ids.size(), st.finish_reason, cid);
                 metrics.monitor_append_delta(mon_id, text, "");
@@ -1589,17 +1629,35 @@ int main(int argc, char** argv) {
             } else {
                 res.set_header("Cache-Control", "no-cache");
                 res.set_header("X-Accel-Buffering", "no");
+                auto sse_state = std::make_shared<SseCleanupState>();
                 res.set_chunked_content_provider("text/event-stream; charset=utf-8",
-                    [&eng, &tok, &alias, &metrics, prompt_ids = std::move(prompt_ids), gp, cid, created, mon_id](size_t, httplib::DataSink& sink) {
+                    [&eng, &tok, &alias, &metrics, sse_state, prompt_ids = std::move(prompt_ids), gp, cid, created, mon_id](size_t, httplib::DataSink& sink) -> bool {
+                        auto finish_mon_once = [&](int code, const ojson& usage_j, const ojson& timings_j, const std::string& em = "") {
+                            if (!sse_state->mon_finished.exchange(true, std::memory_order_acq_rel)) {
+                                metrics.monitor_finish(mon_id, code, usage_j, timings_j, em);
+                            }
+                        };
                         static const char kPing[] = ": keepalive\n\n";
-                        if (!sink.write(kPing, sizeof(kPing) - 1)) return false;
+                        if (sse_state->cancelled.load(std::memory_order_acquire) ||
+                            g_stop.load(std::memory_order_acquire) ||
+                            !sink.write(kPing, sizeof(kPing) - 1)) {
+                            finish_mon_once(499, ojson::object(), ojson::object(), "client_disconnected");
+                            return false;
+                        }
                         muse_http::RequestTracker trk(metrics, "/v1/completions", "completions", true);
                         trk.on_engine_start();
                         muse::GenStats st;
                         muse::IncrementalUTF8Decoder utf8;
                         bool dead = false;
+                        int step_chk = 0;
                         eng.generate(prompt_ids, gp, st, [&](int32_t id) -> bool {
                             trk.on_token();
+                            if (sse_state->cancelled.load(std::memory_order_acquire) ||
+                                g_stop.load(std::memory_order_acquire) ||
+                                ((++step_chk & 15) == 0 && sink.is_writable && !sink.is_writable())) {
+                                dead = true;
+                                return false;
+                            }
                             if (tok.is_special(id)) return true;
                             std::string piece = utf8.feed(tok.decode_token(id));
                             if (piece.empty()) return true;
@@ -1614,39 +1672,49 @@ int main(int argc, char** argv) {
                         });
                         if (dead) {
                             trk.record_cancelled();
-                            metrics.monitor_finish(mon_id, 499, ojson::object(), ojson::object(), "client_disconnected");
-                        } else {
-                            std::string tail = utf8.flush();
-                            if (!tail.empty()) {
-                                metrics.monitor_append_delta(mon_id, tail, "");
-                                json chunk = {
-                                    {"id", cid}, {"object", "text_completion"}, {"created", created}, {"model", alias},
-                                    {"choices", json::array({{{"index", 0}, {"text", tail}, {"finish_reason", nullptr}}})}
-                                };
-                                std::string line = "data: " + chunk.dump() + "\n\n";
-                                sink.write(line.data(), line.size());
+                            finish_mon_once(499, ojson::object(), ojson::object(), "client_disconnected");
+                            return false;
+                        }
+                        std::string tail = utf8.flush();
+                        if (!tail.empty()) {
+                            metrics.monitor_append_delta(mon_id, tail, "");
+                            json chunk = {
+                                {"id", cid}, {"object", "text_completion"}, {"created", created}, {"model", alias},
+                                {"choices", json::array({{{"index", 0}, {"text", tail}, {"finish_reason", nullptr}}})}
+                            };
+                            std::string line = "data: " + chunk.dump() + "\n\n";
+                            if (!sink.write(line.data(), line.size())) {
+                                trk.record_cancelled();
+                                finish_mon_once(499, ojson::object(), ojson::object(), "client_disconnected");
+                                return false;
                             }
-                            trk.record_complete(to_end_stats(st), (int32_t)prompt_ids.size(), st.finish_reason, cid);
-                            ojson usage_j = {
+                        }
+                        trk.record_complete(to_end_stats(st), (int32_t)prompt_ids.size(), st.finish_reason, cid);
+                        ojson usage_j = {
+                            {"prompt_tokens", st.prompt_tokens},
+                            {"completion_tokens", st.completion_tokens},
+                            {"total_tokens", st.prompt_tokens + st.completion_tokens}
+                        };
+                        finish_mon_once(200, usage_j, ojson::object());
+                        json fin = {
+                            {"id", cid}, {"object", "text_completion"}, {"created", created}, {"model", alias},
+                            {"choices", json::array({{{"index", 0}, {"text", ""}, {"finish_reason", st.finish_reason}}})},
+                            {"usage", {
                                 {"prompt_tokens", st.prompt_tokens},
                                 {"completion_tokens", st.completion_tokens},
                                 {"total_tokens", st.prompt_tokens + st.completion_tokens}
-                            };
-                            metrics.monitor_finish(mon_id, 200, usage_j, ojson::object());
-                            json fin = {
-                                {"id", cid}, {"object", "text_completion"}, {"created", created}, {"model", alias},
-                                {"choices", json::array({{{"index", 0}, {"text", ""}, {"finish_reason", st.finish_reason}}})},
-                                {"usage", {
-                                    {"prompt_tokens", st.prompt_tokens},
-                                    {"completion_tokens", st.completion_tokens},
-                                    {"total_tokens", st.prompt_tokens + st.completion_tokens}
-                                }}
-                            };
-                            std::string end_s = "data: " + fin.dump() + "\n\ndata: [DONE]\n\n";
-                            sink.write(end_s.data(), end_s.size());
-                            sink.done();
+                            }}
+                        };
+                        std::string end_s = "data: " + fin.dump() + "\n\ndata: [DONE]\n\n";
+                        if (!sink.write(end_s.data(), end_s.size())) return false;
+                        sink.done();
+                        return true;
+                    },
+                    [&metrics, sse_state, mon_id](bool) {
+                        sse_state->cancelled.store(true, std::memory_order_release);
+                        if (!sse_state->mon_finished.exchange(true, std::memory_order_acq_rel)) {
+                            metrics.monitor_finish(mon_id, 499, ojson::object(), ojson::object(), "client_disconnected");
                         }
-                        return false;
                     });
             }
         };
@@ -1657,18 +1725,18 @@ int main(int argc, char** argv) {
             pico_sec::add_agent_cors_headers(res);
             if (!check_auth(req, res, false, true)) return;
             json body;
-            ojson obody;
             try {
-                body  = json::parse(req.body);
-                obody = ojson::parse(req.body);
+                body = json::parse(req.body);
             } catch (const std::exception& e) {
+                release_request_body(req);
                 metrics.record_non_inference_error("/v1/chat/completions", "invalid_json");
                 res.status = 400;
                 res.set_content(json({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}).dump(), "application/json");
                 return;
             }
+            release_request_body(req);
             const bool stream = jget<bool>(body, "stream", false);
-            const std::string mon_id = metrics.monitor_begin("/v1/chat/completions", jget<std::string>(body, "model", alias), obody, stream);
+            const std::string mon_id = metrics.monitor_begin("/v1/chat/completions", jget<std::string>(body, "model", alias), body, stream);
 
             std::string eff = jget<std::string>(body, "reasoning_effort", "");
             if (eff.empty() && body.contains("reasoning") && body["reasoning"].is_object()) {
@@ -1795,6 +1863,7 @@ int main(int argc, char** argv) {
             for (const auto& im : req_images) img_tok_sum += im.num_merged_tokens();
 
             if (!stream) {
+                body = json{};
                 muse_http::RequestTracker trk(metrics, "/v1/chat/completions", "openai", false);
                 if (!req_images.empty()) trk.record_vision_preprocess((int32_t)req_images.size(), img_tok_sum, vis_prep_sec);
                 trk.on_engine_start();
@@ -1809,6 +1878,7 @@ int main(int argc, char** argv) {
 
                 eng.generate(prompt_ids, gp, st, [&](int32_t id) -> bool {
                     trk.on_token();
+                    if (g_stop.load(std::memory_order_acquire)) return false;
                     bool was_self = (parser.state == MuseChannelParser::State::SelfBody);
                     parser.feed_token(id, tok, dr, dc, dtcs);
                     if (was_self || !dr.empty()) ++reasoning_toks;
@@ -1828,6 +1898,16 @@ int main(int argc, char** argv) {
                     }
                     return true;
                 }, req_images.empty() ? nullptr : &req_images);
+                if (st.finish_reason == "error") {
+                    const std::string em = st.error_msg.empty() ? "Vision or inference request error" : st.error_msg;
+                    trk.record_error("invalid_request_error");
+                    ojson err_j = {{"error", {{"message", em}, {"type", "invalid_request_error"}}}};
+                    metrics.monitor_set_json_response(mon_id, 400, err_j, em);
+                    metrics.monitor_finish(mon_id, 400, ojson::object(), ojson::object(), em);
+                    res.status = 400;
+                    res.set_content(err_j.dump(), "application/json; charset=utf-8");
+                    return;
+                }
                 if (!hit_stop) {
                     parser.flush(dr, dc, dtcs);
                     if (!dr.empty() || !dc.empty()) metrics.monitor_append_delta(mon_id, dc, dr);
@@ -1900,16 +1980,28 @@ int main(int argc, char** argv) {
                 res.set_header("x-reasoning-included", "1");
                 res.set_content(resp.dump(), "application/json");
             } else {
+                body = json{};
                 res.set_header("x-reasoning-included", "1");
                 res.set_header("Cache-Control", "no-cache");
                 res.set_header("X-Accel-Buffering", "no");
+                auto sse_state = std::make_shared<SseCleanupState>();
                 res.set_chunked_content_provider("text/event-stream; charset=utf-8",
-                    [&eng, &tok, &alias, &metrics, &next_call_id,
+                    [&eng, &tok, &alias, &metrics, &next_call_id, sse_state,
                      prompt_ids = std::move(prompt_ids), req_images = std::move(req_images),
                      tools = std::move(tools), stop_strs = std::move(stop_strs),
-                     gp, cid, created, include_usage, n_tools_in, mon_id, img_tok_sum, vis_prep_sec](size_t, httplib::DataSink& sink) {
+                     gp, cid, created, include_usage, n_tools_in, mon_id, img_tok_sum, vis_prep_sec](size_t, httplib::DataSink& sink) -> bool {
+                        auto finish_mon_once = [&](int code, const ojson& usage_j, const ojson& timings_j, const std::string& em = "") {
+                            if (!sse_state->mon_finished.exchange(true, std::memory_order_acq_rel)) {
+                                metrics.monitor_finish(mon_id, code, usage_j, timings_j, em);
+                            }
+                        };
                         static const char kPing[] = ": keepalive\n\n";
-                        if (!sink.write(kPing, sizeof(kPing) - 1)) return false;
+                        if (sse_state->cancelled.load(std::memory_order_acquire) ||
+                            g_stop.load(std::memory_order_acquire) ||
+                            !sink.write(kPing, sizeof(kPing) - 1)) {
+                            finish_mon_once(499, ojson::object(), ojson::object(), "client_disconnected");
+                            return false;
+                        }
                         muse_http::RequestTracker trk(metrics, "/v1/chat/completions", "openai", true);
                         if (!req_images.empty()) trk.record_vision_preprocess((int32_t)req_images.size(), img_tok_sum, vis_prep_sec);
                         trk.on_engine_start();
@@ -2001,7 +2093,9 @@ int main(int argc, char** argv) {
                         int step_chk = 0;
                         eng.generate(prompt_ids, gp, st, [&](int32_t id) -> bool {
                             trk.on_token();
-                            if ((++step_chk & 15) == 0 && sink.is_writable && !sink.is_writable()) {
+                            if (sse_state->cancelled.load(std::memory_order_acquire) ||
+                                g_stop.load(std::memory_order_acquire) ||
+                                ((++step_chk & 15) == 0 && sink.is_writable && !sink.is_writable())) {
                                 client_dead = true;
                                 return false;
                             }
@@ -2078,41 +2172,57 @@ int main(int argc, char** argv) {
 
                         if (client_dead) {
                             trk.record_cancelled();
-                            metrics.monitor_finish(mon_id, 499, usage_j, timings_j, "client_disconnected");
-                        } else {
-                            trk.record_complete(to_end_stats(st), (int32_t)prompt_ids.size(), fin, cid);
-                            metrics.monitor_finish(mon_id, 200, usage_j, timings_j);
-                            (void)send_delta(json::object(), fin);
-                            if (include_usage) {
-                                json uchunk = {
-                                    {"id", cid},
-                                    {"object", "chat.completion.chunk"},
-                                    {"created", created},
-                                    {"model", alias},
-                                    {"choices", json::array()},
-                                    {"usage", {
-                                        {"prompt_tokens", st.prompt_tokens},
-                                        {"completion_tokens", st.completion_tokens},
-                                        {"total_tokens", st.prompt_tokens + st.completion_tokens},
-                                        {"prompt_tokens_details", {{"cached_tokens", st.cached_tokens}}},
-                                        {"completion_tokens_details", {{"reasoning_tokens", reasoning_toks}}}
-                                    }},
-                                    {"timings", {
-                                        {"vision_ms", st.vision_ms},
-                                        {"prefill_ms", st.prefill_ms},
-                                        {"decode_ms", st.decode_ms},
-                                        {"decode_tok_s", dec_tps},
-                                        {"spec_al", al}
-                                    }}
-                                };
-                                std::string uline = "data: " + uchunk.dump() + "\n\n";
-                                sink.write(uline.data(), uline.size());
-                            }
-                            static const char kDone[] = "data: [DONE]\n\n";
-                            sink.write(kDone, sizeof(kDone) - 1);
-                            sink.done();
+                            finish_mon_once(499, usage_j, timings_j, "client_disconnected");
+                            return false;
                         }
-                        return false;
+                        if (st.finish_reason == "error") {
+                            const std::string em = st.error_msg.empty() ? "Vision or inference request error" : st.error_msg;
+                            trk.record_error("invalid_request_error");
+                            finish_mon_once(400, usage_j, timings_j, em);
+                            json err_ev = {{"error", {{"message", em}, {"type", "invalid_request_error"}}}};
+                            std::string eline = "data: " + err_ev.dump() + "\n\ndata: [DONE]\n\n";
+                            if (!sink.write(eline.data(), eline.size())) return false;
+                            sink.done();
+                            return true;
+                        }
+                        trk.record_complete(to_end_stats(st), (int32_t)prompt_ids.size(), fin, cid);
+                        finish_mon_once(200, usage_j, timings_j);
+                        if (!send_delta(json::object(), fin)) return false;
+                        if (include_usage) {
+                            json uchunk = {
+                                {"id", cid},
+                                {"object", "chat.completion.chunk"},
+                                {"created", created},
+                                {"model", alias},
+                                {"choices", json::array()},
+                                {"usage", {
+                                    {"prompt_tokens", st.prompt_tokens},
+                                    {"completion_tokens", st.completion_tokens},
+                                    {"total_tokens", st.prompt_tokens + st.completion_tokens},
+                                    {"prompt_tokens_details", {{"cached_tokens", st.cached_tokens}}},
+                                    {"completion_tokens_details", {{"reasoning_tokens", reasoning_toks}}}
+                                }},
+                                {"timings", {
+                                    {"vision_ms", st.vision_ms},
+                                    {"prefill_ms", st.prefill_ms},
+                                    {"decode_ms", st.decode_ms},
+                                    {"decode_tok_s", dec_tps},
+                                    {"spec_al", al}
+                                }}
+                            };
+                            std::string uline = "data: " + uchunk.dump() + "\n\n";
+                            if (!sink.write(uline.data(), uline.size())) return false;
+                        }
+                        static const char kDone[] = "data: [DONE]\n\n";
+                        if (!sink.write(kDone, sizeof(kDone) - 1)) return false;
+                        sink.done();
+                        return true;
+                    },
+                    [&metrics, sse_state, mon_id](bool) {
+                        sse_state->cancelled.store(true, std::memory_order_release);
+                        if (!sse_state->mon_finished.exchange(true, std::memory_order_acq_rel)) {
+                            metrics.monitor_finish(mon_id, 499, ojson::object(), ojson::object(), "client_disconnected");
+                        }
                     });
             }
         };
@@ -2124,19 +2234,19 @@ int main(int argc, char** argv) {
             pico_sec::add_agent_cors_headers(res);
             if (!check_auth(req, res, true, true)) return;
             json body;
-            ojson obody;
             try {
-                body  = json::parse(req.body);
-                obody = ojson::parse(req.body);
+                body = json::parse(req.body);
             } catch (const std::exception& e) {
+                release_request_body(req);
                 metrics.record_non_inference_error("/v1/messages", "invalid_json");
                 res.status = 400;
                 res.set_content(json({{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}}).dump(), "application/json");
                 return;
             }
+            release_request_body(req);
             const bool stream = jget<bool>(body, "stream", false);
             const std::string req_model = jget<std::string>(body, "model", alias);
-            const std::string mon_id = metrics.monitor_begin("/v1/messages", req_model, obody, stream);
+            const std::string mon_id = metrics.monitor_begin("/v1/messages", req_model, body, stream);
 
             json msgs = json::array();
             if (body.contains("system")) {
@@ -2327,6 +2437,7 @@ int main(int argc, char** argv) {
             };
 
             if (!stream) {
+                body = json{};
                 muse_http::RequestTracker trk(metrics, "/v1/messages", "anthropic", false);
                 if (!req_images.empty()) trk.record_vision_preprocess((int32_t)req_images.size(), img_tok_sum, vis_prep_sec);
                 trk.on_engine_start();
@@ -2337,21 +2448,42 @@ int main(int argc, char** argv) {
                 std::string all_r, all_c, dr, dc;
                 std::vector<muse::ParsedToolCall> all_tcs, dtcs;
                 bool hit_stop = false;
+                std::string matched_stop_seq;
                 eng.generate(prompt_ids, gp, st, [&](int32_t id) -> bool {
                     trk.on_token();
+                    if (g_stop.load(std::memory_order_acquire)) return false;
                     parser.feed_token(id, tok, dr, dc, dtcs);
                     if (!dr.empty() || !dc.empty()) metrics.monitor_append_delta(mon_id, dc, dr);
                     all_r += dr;
                     all_c += dc;
                     for (auto& tc : dtcs) all_tcs.push_back(std::move(tc));
                     if (!stop_strs.empty() && !dc.empty()) {
+                        size_t best_pos = std::string::npos;
                         for (const auto& s : stop_strs) {
                             size_t sp = all_c.find(s);
-                            if (sp != std::string::npos) { all_c.resize(sp); hit_stop = true; return false; }
+                            if (sp != std::string::npos && sp < best_pos) {
+                                best_pos = sp;
+                                matched_stop_seq = s;
+                            }
+                        }
+                        if (best_pos != std::string::npos) {
+                            all_c.resize(best_pos);
+                            hit_stop = true;
+                            return false;
                         }
                     }
                     return true;
                 }, req_images.empty() ? nullptr : &req_images);
+                if (st.finish_reason == "error") {
+                    const std::string em = st.error_msg.empty() ? "Vision or inference request error" : st.error_msg;
+                    trk.record_error("invalid_request_error");
+                    ojson err_j = {{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", em}}}};
+                    metrics.monitor_set_json_response(mon_id, 400, err_j, em);
+                    metrics.monitor_finish(mon_id, 400, ojson::object(), ojson::object(), em);
+                    res.status = 400;
+                    res.set_content(err_j.dump(), "application/json; charset=utf-8");
+                    return;
+                }
                 if (!hit_stop) {
                     parser.flush(dr, dc, dtcs);
                     if (!dr.empty() || !dc.empty()) metrics.monitor_append_delta(mon_id, dc, dr);
@@ -2407,25 +2539,37 @@ int main(int argc, char** argv) {
                     {"model", req_model},
                     {"content", std::move(content_arr)},
                     {"stop_reason", stop_reason},
-                    {"stop_sequence", nullptr},
+                    {"stop_sequence", hit_stop ? ojson(matched_stop_seq) : ojson(nullptr)},
                     {"usage", usage_j}
                 };
                 metrics.monitor_set_json_response(mon_id, 200, resp);
                 metrics.monitor_finish(mon_id, 200, usage_j, timings_j);
                 res.set_content(resp.dump(), "application/json");
             } else {
+                body = json{};
                 res.set_header("Cache-Control", "no-cache");
                 res.set_header("X-Accel-Buffering", "no");
+                auto sse_state = std::make_shared<SseCleanupState>();
                 res.set_chunked_content_provider("text/event-stream; charset=utf-8",
-                    [&eng, &tok, &metrics, next_toolu_id,
+                    [&eng, &tok, &metrics, next_toolu_id, sse_state,
                      prompt_ids = std::move(prompt_ids), req_images = std::move(req_images),
                      tools = std::move(tools), stop_strs = std::move(stop_strs),
-                     gp, mid, req_model, emit_thinking, mon_id, img_tok_sum, vis_prep_sec](size_t, httplib::DataSink& sink) {
+                     gp, mid, req_model, emit_thinking, mon_id, img_tok_sum, vis_prep_sec](size_t, httplib::DataSink& sink) -> bool {
+                        auto finish_mon_once = [&](int code, const ojson& usage_j, const ojson& timings_j, const std::string& em = "") {
+                            if (!sse_state->mon_finished.exchange(true, std::memory_order_acq_rel)) {
+                                metrics.monitor_finish(mon_id, code, usage_j, timings_j, em);
+                            }
+                        };
                         auto write_ev = [&](const char* ev, const json& data) -> bool {
                             std::string s = std::string("event: ") + ev + "\ndata: " + data.dump() + "\n\n";
                             return sink.write(s.data(), s.size());
                         };
-                        if (!write_ev("ping", json{{"type", "ping"}})) return false;
+                        if (sse_state->cancelled.load(std::memory_order_acquire) ||
+                            g_stop.load(std::memory_order_acquire) ||
+                            !write_ev("ping", json{{"type", "ping"}})) {
+                            finish_mon_once(499, ojson::object(), ojson::object(), "client_disconnected");
+                            return false;
+                        }
                         muse_http::RequestTracker trk(metrics, "/v1/messages", "anthropic", true);
                         if (!req_images.empty()) trk.record_vision_preprocess((int32_t)req_images.size(), img_tok_sum, vis_prep_sec);
                         trk.on_engine_start();
@@ -2437,7 +2581,12 @@ int main(int argc, char** argv) {
                         int blk_idx = -1;
                         int open_kind = 0; // 0=none, 1=thinking, 2=text
                         bool had_tools = false;
+                        bool hit_stop = false;
                         bool client_dead = false;
+                        std::string matched_stop_seq;
+                        std::string stop_buf;
+                        size_t max_stop_len = 0;
+                        for (const auto& s : stop_strs) max_stop_len = std::max(max_stop_len, s.size());
 
                         auto ensure_msg_start = [&]() -> bool {
                             if (started_msg) return true;
@@ -2462,11 +2611,53 @@ int main(int argc, char** argv) {
                             open_kind = 0;
                             return write_ev("content_block_stop", json{{"type", "content_block_stop"}, {"index", blk_idx}});
                         };
+                        auto send_text_raw = [&](const std::string& txt) -> bool {
+                            if (txt.empty()) return true;
+                            metrics.monitor_append_delta(mon_id, txt, "");
+                            if (!ensure_msg_start()) { client_dead = true; return false; }
+                            if (open_kind != 2) {
+                                if (!close_open()) { client_dead = true; return false; }
+                                ++blk_idx; open_kind = 2;
+                                if (!write_ev("content_block_start", json{{"type", "content_block_start"}, {"index", blk_idx}, {"content_block", {{"type", "text"}, {"text", ""}}}})) { client_dead = true; return false; }
+                            }
+                            if (!write_ev("content_block_delta", json{{"type", "content_block_delta"}, {"index", blk_idx}, {"delta", {{"type", "text_delta"}, {"text", txt}}}})) { client_dead = true; return false; }
+                            return true;
+                        };
+                        auto emit_text = [&](const std::string& dc) -> bool {
+                            if (dc.empty()) return true;
+                            if (stop_strs.empty()) return send_text_raw(dc);
+                            stop_buf += dc;
+                            size_t best_pos = std::string::npos;
+                            for (const auto& s : stop_strs) {
+                                size_t sp = stop_buf.find(s);
+                                if (sp != std::string::npos && sp < best_pos) {
+                                    best_pos = sp;
+                                    matched_stop_seq = s;
+                                }
+                            }
+                            if (best_pos != std::string::npos) {
+                                hit_stop = true;
+                                if (best_pos > 0) {
+                                    if (!send_text_raw(stop_buf.substr(0, best_pos))) return false;
+                                }
+                                stop_buf.clear();
+                                return false;
+                            }
+                            if (stop_buf.size() >= max_stop_len) {
+                                size_t emit_len = stop_buf.size() - (max_stop_len - 1);
+                                std::string piece = stop_buf.substr(0, emit_len);
+                                stop_buf.erase(0, emit_len);
+                                return send_text_raw(piece);
+                            }
+                            return true;
+                        };
 
                         int step_chk = 0;
                         eng.generate(prompt_ids, gp, st, [&](int32_t id) -> bool {
                             trk.on_token();
-                            if ((++step_chk & 15) == 0 && sink.is_writable && !sink.is_writable()) {
+                            if (sse_state->cancelled.load(std::memory_order_acquire) ||
+                                g_stop.load(std::memory_order_acquire) ||
+                                ((++step_chk & 15) == 0 && sink.is_writable && !sink.is_writable())) {
                                 client_dead = true;
                                 return false;
                             }
@@ -2483,17 +2674,13 @@ int main(int argc, char** argv) {
                                 }
                                 if (!write_ev("content_block_delta", json{{"type", "content_block_delta"}, {"index", blk_idx}, {"delta", {{"type", "thinking_delta"}, {"thinking", dr}}}})) { client_dead = true; return false; }
                             }
-                            if (!dc.empty()) {
-                                metrics.monitor_append_delta(mon_id, dc, "");
-                                if (!ensure_msg_start()) { client_dead = true; return false; }
-                                if (open_kind != 2) {
-                                    if (!close_open()) { client_dead = true; return false; }
-                                    ++blk_idx; open_kind = 2;
-                                    if (!write_ev("content_block_start", json{{"type", "content_block_start"}, {"index", blk_idx}, {"content_block", {{"type", "text"}, {"text", ""}}}})) { client_dead = true; return false; }
-                                }
-                                if (!write_ev("content_block_delta", json{{"type", "content_block_delta"}, {"index", blk_idx}, {"delta", {{"type", "text_delta"}, {"text", dc}}}})) { client_dead = true; return false; }
-                            }
+                            if (!dc.empty() && !emit_text(dc)) return false;
                             for (const auto& tc : dtcs) {
+                                if (!stop_buf.empty()) {
+                                    std::string rem = std::move(stop_buf);
+                                    stop_buf.clear();
+                                    if (!send_text_raw(rem)) return false;
+                                }
                                 had_tools = true;
                                 if (!ensure_msg_start() || !close_open()) { client_dead = true; return false; }
                                 ++blk_idx;
@@ -2509,14 +2696,6 @@ int main(int argc, char** argv) {
                         double dec_tps = (st.completion_tokens > 1 && st.decode_ms > 0)
                             ? (st.completion_tokens - 1) * 1000.0 / st.decode_ms : 0.0;
                         double al = st.spec_steps > 0 ? (double)st.spec_accepted / st.spec_steps : 0.0;
-                        std::string stop_reason = had_tools ? "tool_use" : (st.finish_reason == "length" ? "max_tokens" : "end_turn");
-                        char lbuf[280];
-                        std::snprintf(lbuf, sizeof(lbuf),
-                                      "/v1/messages stream=1 slot=%d imgs=%zu in=%d cached=%d out=%d vis=%.1fms pf=%.1fms dec=%.1ft/s AL=%.2f fin=%s%s",
-                                      st.slot_id, req_images.size(), st.prompt_tokens, st.cached_tokens, st.completion_tokens,
-                                      st.vision_ms, st.prefill_ms, dec_tps, al, stop_reason.c_str(), client_dead ? " CANCELLED" : "");
-                        metrics.log("req", "info", lbuf);
-
                         ojson usage_j = {
                             {"input_tokens", std::max(0, st.prompt_tokens - st.cached_tokens)},
                             {"cache_read_input_tokens", st.cached_tokens},
@@ -2531,9 +2710,26 @@ int main(int argc, char** argv) {
                         };
 
                         if (client_dead) {
+                            char lbuf[280];
+                            std::snprintf(lbuf, sizeof(lbuf),
+                                          "/v1/messages stream=1 slot=%d imgs=%zu in=%d cached=%d out=%d vis=%.1fms pf=%.1fms dec=%.1ft/s AL=%.2f fin=cancelled CANCELLED",
+                                          st.slot_id, req_images.size(), st.prompt_tokens, st.cached_tokens, st.completion_tokens,
+                                          st.vision_ms, st.prefill_ms, dec_tps, al);
+                            metrics.log("req", "info", lbuf);
                             trk.record_cancelled();
-                            metrics.monitor_finish(mon_id, 499, usage_j, timings_j, "client_disconnected");
-                        } else {
+                            finish_mon_once(499, usage_j, timings_j, "client_disconnected");
+                            return false;
+                        }
+                        if (st.finish_reason == "error") {
+                            const std::string em = st.error_msg.empty() ? "Vision or inference request error" : st.error_msg;
+                            trk.record_error("invalid_request_error");
+                            finish_mon_once(400, usage_j, timings_j, em);
+                            if (!write_ev("error", json{{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", em}}}})) return false;
+                            sink.done();
+                            return true;
+                        }
+
+                        if (!hit_stop) {
                             std::string dr, dc;
                             std::vector<muse::ParsedToolCall> dtcs;
                             parser.flush(dr, dc, dtcs);
@@ -2543,11 +2739,10 @@ int main(int argc, char** argv) {
                                 if (open_kind != 1) { (void)close_open(); ++blk_idx; open_kind = 1; (void)write_ev("content_block_start", json{{"type", "content_block_start"}, {"index", blk_idx}, {"content_block", {{"type", "thinking"}, {"thinking", ""}}}}); }
                                 (void)write_ev("content_block_delta", json{{"type", "content_block_delta"}, {"index", blk_idx}, {"delta", {{"type", "thinking_delta"}, {"thinking", dr}}}});
                             }
-                            if (!dc.empty()) {
-                                metrics.monitor_append_delta(mon_id, dc, "");
-                                (void)ensure_msg_start();
-                                if (open_kind != 2) { (void)close_open(); ++blk_idx; open_kind = 2; (void)write_ev("content_block_start", json{{"type", "content_block_start"}, {"index", blk_idx}, {"content_block", {{"type", "text"}, {"text", ""}}}}); }
-                                (void)write_ev("content_block_delta", json{{"type", "content_block_delta"}, {"index", blk_idx}, {"delta", {{"type", "text_delta"}, {"text", dc}}}});
+                            if (!dc.empty()) (void)emit_text(dc);
+                            if (!hit_stop && !stop_buf.empty()) {
+                                (void)send_text_raw(stop_buf);
+                                stop_buf.clear();
                             }
                             for (const auto& tc : dtcs) {
                                 had_tools = true;
@@ -2558,35 +2753,68 @@ int main(int argc, char** argv) {
                                 (void)write_ev("content_block_delta", json{{"type", "content_block_delta"}, {"index", blk_idx}, {"delta", {{"type", "input_json_delta"}, {"partial_json", tc.arguments_json}}}});
                                 (void)write_ev("content_block_stop", json{{"type", "content_block_stop"}, {"index", blk_idx}});
                             }
-                            stop_reason = had_tools ? "tool_use" : (st.finish_reason == "length" ? "max_tokens" : "end_turn");
-                            trk.record_complete(to_end_stats(st), (int32_t)prompt_ids.size(), stop_reason, mid);
-                            metrics.monitor_finish(mon_id, 200, usage_j, timings_j);
-                            (void)ensure_msg_start();
-                            if (blk_idx < 0 && !had_tools) {
-                                ++blk_idx; open_kind = 2;
-                                (void)write_ev("content_block_start", json{{"type", "content_block_start"}, {"index", blk_idx}, {"content_block", {{"type", "text"}, {"text", ""}}}});
-                            }
-                            (void)close_open();
-                            (void)write_ev("message_delta", json{
-                                {"type", "message_delta"},
-                                {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
-                                {"usage", {
-                                    {"input_tokens", std::max(0, st.prompt_tokens - st.cached_tokens)},
-                                    {"cache_read_input_tokens", st.cached_tokens},
-                                    {"output_tokens", st.completion_tokens}
-                                }}
-                            });
-                            (void)write_ev("message_stop", json{{"type", "message_stop"}});
-                            sink.done();
                         }
-                        return false;
+
+                        std::string stop_reason = had_tools ? "tool_use"
+                                                : (hit_stop ? "stop_sequence"
+                                                : (st.finish_reason == "length" ? "max_tokens" : "end_turn"));
+                        char lbuf[280];
+                        std::snprintf(lbuf, sizeof(lbuf),
+                                      "/v1/messages stream=1 slot=%d imgs=%zu in=%d cached=%d out=%d vis=%.1fms pf=%.1fms dec=%.1ft/s AL=%.2f fin=%s",
+                                      st.slot_id, req_images.size(), st.prompt_tokens, st.cached_tokens, st.completion_tokens,
+                                      st.vision_ms, st.prefill_ms, dec_tps, al, stop_reason.c_str());
+                        metrics.log("req", "info", lbuf);
+
+                        trk.record_complete(to_end_stats(st), (int32_t)prompt_ids.size(), stop_reason, mid);
+                        finish_mon_once(200, usage_j, timings_j);
+                        if (!ensure_msg_start()) return false;
+                        if (blk_idx < 0 && !had_tools) {
+                            ++blk_idx; open_kind = 2;
+                            if (!write_ev("content_block_start", json{{"type", "content_block_start"}, {"index", blk_idx}, {"content_block", {{"type", "text"}, {"text", ""}}}})) return false;
+                        }
+                        if (!close_open()) return false;
+                        if (!write_ev("message_delta", json{
+                            {"type", "message_delta"},
+                            {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", hit_stop ? json(matched_stop_seq) : json(nullptr)}}},
+                            {"usage", {
+                                {"input_tokens", std::max(0, st.prompt_tokens - st.cached_tokens)},
+                                {"cache_read_input_tokens", st.cached_tokens},
+                                {"output_tokens", st.completion_tokens}
+                            }}
+                        })) return false;
+                        if (!write_ev("message_stop", json{{"type", "message_stop"}})) return false;
+                        sink.done();
+                        return true;
+                    },
+                    [&metrics, sse_state, mon_id](bool) {
+                        sse_state->cancelled.store(true, std::memory_order_release);
+                        if (!sse_state->mon_finished.exchange(true, std::memory_order_acq_rel)) {
+                            metrics.monitor_finish(mon_id, 499, ojson::object(), ojson::object(), "client_disconnected");
+                        }
                     });
             }
         };
         svr.Post("/v1/messages", handle_messages);
         svr.Post("/messages", handle_messages);
 
+        std::atomic<bool> sig_watcher_exit{false};
+        std::thread sig_watcher([&]() {
+            while (!sig_watcher_exit.load(std::memory_order_acquire)) {
+                if (g_sig_received) {
+                    g_stop.store(true, std::memory_order_release);
+                    eng.cancel_all();
+                    svr.stop();
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        });
+
         svr.listen(host, port);
+        g_stop.store(true, std::memory_order_release);
+        eng.cancel_all();
+        sig_watcher_exit.store(true, std::memory_order_release);
+        if (sig_watcher.joinable()) sig_watcher.join();
         metrics.stop_sampler();
         return 0;
     }

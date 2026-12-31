@@ -9,6 +9,9 @@
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <random>
 #include <sstream>
 
@@ -114,26 +117,27 @@ std::string collapse_line(std::string_view s, size_t limit = 240) {
     return out;
 }
 
-std::string schema_type_str(const ojson& spec) {
-    if (!spec.is_object()) return "";
+template <typename J>
+std::string schema_type_str_t(const J& spec, int depth = 0) {
+    if (depth > 16 || !spec.is_object()) return "";
     std::string kind;
     if (auto it = spec.find("type"); it != spec.end()) {
         if (it->is_string()) {
-            kind = it->get<std::string>();
+            kind = it->template get<std::string>();
         } else if (it->is_array()) {
             for (const auto& k : *it) {
                 if (!kind.empty()) kind.append(" | ");
-                kind.append(k.is_string() ? k.get<std::string>() : k.dump());
+                kind.append(k.is_string() ? k.template get<std::string>() : k.dump());
             }
         }
     }
     if (kind.empty()) {
-        const ojson* opts = nullptr;
+        const J* opts = nullptr;
         if (spec.contains("anyOf") && spec["anyOf"].is_array()) opts = &spec["anyOf"];
         else if (spec.contains("oneOf") && spec["oneOf"].is_array()) opts = &spec["oneOf"];
         if (opts) {
             for (const auto& o : *opts) {
-                std::string t = schema_type_str(o);
+                std::string t = schema_type_str_t(o, depth + 1);
                 if (!t.empty()) {
                     if (!kind.empty()) kind.append(" | ");
                     kind.append(t);
@@ -144,10 +148,135 @@ std::string schema_type_str(const ojson& spec) {
         }
     }
     if (kind == "array" && spec.contains("items") && spec["items"].is_object()) {
-        std::string itype = schema_type_str(spec["items"]);
+        std::string itype = schema_type_str_t(spec["items"], depth + 1);
         if (!itype.empty()) kind = "array of " + itype;
     }
     return kind;
+}
+
+template <typename J>
+J prune_json_budget_t(const J& src, size_t& budget, bool& cut, int depth = 0) {
+    constexpr int kMaxDepth = 16;
+    if (depth > kMaxDepth || budget < 32) {
+        cut = true;
+        return J("[truncated]");
+    }
+    if (src.is_string()) {
+        const std::string& s = src.template get_ref<const std::string&>();
+        const size_t cap = std::min<size_t>(budget, 8192);
+        if (s.size() <= cap) {
+            budget -= s.size();
+            return src;
+        }
+        cut = true;
+        size_t take = cap > 32 ? cap - 16 : 0;
+        while (take > 0 && (static_cast<unsigned char>(s[take]) & 0xC0) == 0x80) --take;
+        budget = budget > take ? budget - take : 0;
+        return J(s.substr(0, take) + "...[truncated]");
+    }
+    if (src.is_array()) {
+        J arr = J::array();
+        size_t count = 0;
+        for (const auto& el : src) {
+            if (++count > 256 || budget < 48) {
+                cut = true;
+                arr.push_back("[...truncated]");
+                break;
+            }
+            arr.push_back(prune_json_budget_t(el, budget, cut, depth + 1));
+        }
+        return arr;
+    }
+    if (src.is_object()) {
+        J obj = J::object();
+        size_t count = 0;
+        for (auto it = src.begin(); it != src.end(); ++it) {
+            if (++count > 128 || budget < 48) {
+                cut = true;
+                obj["_truncated"] = true;
+                break;
+            }
+            const size_t klen = std::min<size_t>(it.key().size(), 128);
+            budget = budget > klen ? budget - klen : 0;
+            obj[it.key().substr(0, klen)] = prune_json_budget_t(it.value(), budget, cut, depth + 1);
+        }
+        return obj;
+    }
+    budget = budget > 8 ? budget - 8 : 0;
+    return src;
+}
+
+template <typename J>
+std::pair<std::string, bool> bounded_json_dump_t(const J& j,
+                                                 size_t max_bytes = pico_sec::kMaxMonitorDumpBytes,
+                                                 int indent = 2) {
+    size_t budget = max_bytes;
+    bool cut = false;
+    J pruned = prune_json_budget_t(j, budget, cut, 0);
+    std::string dumped = pruned.dump(indent, ' ', false, nlohmann::json::error_handler_t::replace);
+    if (dumped.size() > max_bytes) {
+        size_t take = max_bytes;
+        while (take > 0 && (static_cast<unsigned char>(dumped[take]) & 0xC0) == 0x80) --take;
+        dumped.resize(take);
+        cut = true;
+    }
+    return {std::move(dumped), cut};
+}
+
+template <typename J>
+ojson extract_offered_tools_t(const J& tools) {
+    ojson out = ojson::array();
+    if (!tools.is_array()) return out;
+    size_t count = 0;
+    for (const auto& tool : tools) {
+        if (count >= 128) break;
+        if (!tool.is_object()) continue;
+        const J& fn = (tool.contains("function") && tool["function"].is_object()) ? tool["function"] : tool;
+        std::string name;
+        if (fn.contains("name") && fn["name"].is_string()) name = fn["name"].template get<std::string>();
+        else if (tool.contains("type") && tool["type"].is_string()) name = tool["type"].template get<std::string>();
+        if (name.empty()) continue;
+
+        const J empty_obj = J::object();
+        const J* schema = &empty_obj;
+        if (fn.contains("parameters") && fn["parameters"].is_object()) schema = &fn["parameters"];
+        else if (fn.contains("input_schema") && fn["input_schema"].is_object()) schema = &fn["input_schema"];
+
+        std::vector<std::string> req_list;
+        if (schema->contains("required") && (*schema)["required"].is_array()) {
+            for (const auto& r : (*schema)["required"]) {
+                if (r.is_string()) req_list.push_back(r.template get<std::string>());
+            }
+        }
+        ojson params = ojson::array();
+        if (schema->contains("properties") && (*schema)["properties"].is_object()) {
+            size_t pc = 0;
+            for (auto it = (*schema)["properties"].begin(); it != (*schema)["properties"].end() && pc < 64; ++it, ++pc) {
+                std::string pdesc;
+                if (it.value().is_object() && it.value().contains("description") && it.value()["description"].is_string()) {
+                    pdesc = collapse_line(it.value()["description"].template get_ref<const std::string&>());
+                }
+                bool is_req = std::find(req_list.begin(), req_list.end(), it.key()) != req_list.end();
+                params.push_back(ojson{
+                    {"name", it.key()},
+                    {"type", schema_type_str_t(it.value(), 0)},
+                    {"required", is_req},
+                    {"description", std::move(pdesc)},
+                });
+            }
+        }
+        std::string desc;
+        if (fn.contains("description") && fn["description"].is_string()) {
+            desc = collapse_line(fn["description"].template get_ref<const std::string&>());
+        }
+        out.push_back(ojson{
+            {"name", std::move(name)},
+            {"description", std::move(desc)},
+            {"params", std::move(params)},
+        });
+        ++count;
+    }
+    return out;
 }
 
 } // namespace
@@ -564,12 +693,14 @@ MetricsStore::SysSample MetricsStore::read_sys_sample() {
 }
 
 void MetricsStore::start_sampler(std::function<MuseTelemetryView()> poll_fn) {
+    std::lock_guard<std::mutex> lk(sampler_lifecycle_mu_);
     if (sampler_thread_.joinable()) return;
     sampler_stop_.store(false, std::memory_order_release);
     sampler_thread_ = std::thread(&MetricsStore::sampler_loop, this, std::move(poll_fn));
 }
 
 void MetricsStore::stop_sampler() {
+    std::lock_guard<std::mutex> lk(sampler_lifecycle_mu_);
     sampler_stop_.store(true, std::memory_order_release);
     state_cv_.notify_all();
     log_cv_.notify_all();
@@ -577,6 +708,9 @@ void MetricsStore::stop_sampler() {
 }
 
 void MetricsStore::sampler_loop(std::function<MuseTelemetryView()> poll_fn) {
+#ifdef __GLIBC__
+    int idle_trim_ticks = 0;
+#endif
     while (!sampler_stop_.load(std::memory_order_acquire)) {
         SysSample sys = read_sys_sample();
         MuseTelemetryView tel = poll_fn ? poll_fn() : MuseTelemetryView{};
@@ -605,6 +739,16 @@ void MetricsStore::sampler_loop(std::function<MuseTelemetryView()> poll_fn) {
             }
         }
         notify_state_changed();
+#ifdef __GLIBC__
+        if (tel.live_state == "idle") {
+            if (++idle_trim_ticks >= 15) {
+                idle_trim_ticks = 0;
+                malloc_trim(0);
+            }
+        } else {
+            idle_trim_ticks = 0;
+        }
+#endif
 
         for (int i = 0; i < 10 && !sampler_stop_.load(std::memory_order_acquire); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1142,58 +1286,7 @@ std::pair<std::string, bool> MetricsStore::truncate_monitor(const std::string& s
 }
 
 ojson MetricsStore::extract_offered_tools(const ojson& tools) {
-    ojson out = ojson::array();
-    if (!tools.is_array()) return out;
-    size_t count = 0;
-    for (const auto& tool : tools) {
-        if (count >= 128) break;
-        if (!tool.is_object()) continue;
-        const ojson& fn = (tool.contains("function") && tool["function"].is_object()) ? tool["function"] : tool;
-        std::string name;
-        if (fn.contains("name") && fn["name"].is_string()) name = fn["name"].get<std::string>();
-        else if (tool.contains("type") && tool["type"].is_string()) name = tool["type"].get<std::string>();
-        if (name.empty()) continue;
-
-        const ojson empty_obj = ojson::object();
-        const ojson* schema = &empty_obj;
-        if (fn.contains("parameters") && fn["parameters"].is_object()) schema = &fn["parameters"];
-        else if (fn.contains("input_schema") && fn["input_schema"].is_object()) schema = &fn["input_schema"];
-
-        std::vector<std::string> req_list;
-        if (schema->contains("required") && (*schema)["required"].is_array()) {
-            for (const auto& r : (*schema)["required"]) {
-                if (r.is_string()) req_list.push_back(r.get<std::string>());
-            }
-        }
-        ojson params = ojson::array();
-        if (schema->contains("properties") && (*schema)["properties"].is_object()) {
-            size_t pc = 0;
-            for (auto it = (*schema)["properties"].begin(); it != (*schema)["properties"].end() && pc < 64; ++it, ++pc) {
-                std::string pdesc;
-                if (it.value().is_object() && it.value().contains("description") && it.value()["description"].is_string()) {
-                    pdesc = collapse_line(it.value()["description"].get_ref<const std::string&>());
-                }
-                bool is_req = std::find(req_list.begin(), req_list.end(), it.key()) != req_list.end();
-                params.push_back(ojson{
-                    {"name", it.key()},
-                    {"type", schema_type_str(it.value())},
-                    {"required", is_req},
-                    {"description", std::move(pdesc)},
-                });
-            }
-        }
-        std::string desc;
-        if (fn.contains("description") && fn["description"].is_string()) {
-            desc = collapse_line(fn["description"].get_ref<const std::string&>());
-        }
-        out.push_back(ojson{
-            {"name", std::move(name)},
-            {"description", std::move(desc)},
-            {"params", std::move(params)},
-        });
-        ++count;
-    }
-    return out;
+    return extract_offered_tools_t(tools);
 }
 
 std::string MetricsStore::monitor_begin(const std::string& path, const std::string& model,
@@ -1217,6 +1310,37 @@ std::string MetricsStore::monitor_begin(const std::string& path, const std::stri
         }
     }
     auto [trunc_in, cut] = pico_sec::bounded_json_dump(req_body, pico_sec::kMaxMonitorDumpBytes, 2);
+    rec.input = std::move(trunc_in);
+    rec.input_truncated = cut;
+
+    std::string id = rec.id;
+    std::lock_guard<std::mutex> lk(mon_mu_);
+    mon_records_.push_back(std::move(rec));
+    if (mon_records_.size() > kMaxMonitorRecords) mon_records_.pop_front();
+    return id;
+}
+
+std::string MetricsStore::monitor_begin(const std::string& path, const std::string& model,
+                                        const nlohmann::json& req_body, bool stream) {
+    MonitorRecord rec;
+    rec.id = random_hex(12);
+    rec.path = path;
+    rec.model = model.empty() ? info_.alias : model;
+    rec.started_at = now_epoch_sec();
+    rec.clock0 = std::chrono::steady_clock::now();
+    rec.state = "queued";
+    rec.stream = stream;
+
+    if (req_body.is_object()) {
+        if (req_body.contains("response_format") && req_body["response_format"].is_object() &&
+            req_body["response_format"].contains("type") && req_body["response_format"]["type"].is_string()) {
+            rec.response_format = req_body["response_format"]["type"].get<std::string>();
+        }
+        if (req_body.contains("tools")) {
+            rec.tools = extract_offered_tools_t(req_body["tools"]);
+        }
+    }
+    auto [trunc_in, cut] = bounded_json_dump_t(req_body, pico_sec::kMaxMonitorDumpBytes, 2);
     rec.input = std::move(trunc_in);
     rec.input_truncated = cut;
 

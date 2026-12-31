@@ -142,7 +142,6 @@ void resize_rgb_lanczos3(const uint8_t* src, int in_h, int in_w,
     dst_rgb.resize((size_t)out_h * out_w * 3);
     if (in_h == out_h && in_w == out_w) {
         const size_t n = dst_rgb.size();
-#pragma omp parallel for schedule(static) if(n >= 65536)
         for (size_t i = 0; i < n; ++i) dst_rgb[i] = (float)src[i];
         return;
     }
@@ -151,7 +150,6 @@ void resize_rgb_lanczos3(const uint8_t* src, int in_h, int in_w,
 
     // Horizontal pass: [in_h, out_w, 3]
     std::vector<float> tmp((size_t)in_h * out_w * 3);
-#pragma omp parallel for schedule(static) if(in_h * out_w >= 16384)
     for (int y = 0; y < in_h; ++y) {
         const uint8_t* srow = src + (size_t)y * in_w * 3;
         float* trow = tmp.data() + (size_t)y * out_w * 3;
@@ -174,7 +172,6 @@ void resize_rgb_lanczos3(const uint8_t* src, int in_h, int in_w,
     }
 
     // Vertical pass: [out_h, out_w, 3], clamped to [0, 255] like Pillow uint8 resample
-#pragma omp parallel for schedule(static) if(out_h * out_w >= 16384)
     for (int oy = 0; oy < out_h; ++oy) {
         int ymin = cy.bounds[2 * oy + 0];
         int cnt  = cy.bounds[2 * oy + 1];
@@ -212,10 +209,22 @@ struct BumpArena {
     std::vector<void*> fallback_ptrs;
 
     ~BumpArena() {
-        for (void* p : fallback_ptrs) if (p) cudaFree(p);
+        release_fallbacks();
     }
 
-    void* alloc(size_t bytes) {
+    void release_fallbacks() {
+        for (void* p : fallback_ptrs) if (p) cudaFree(p);
+        fallback_ptrs.clear();
+    }
+
+    void reset() {
+        off1 = 0;
+        off2 = 0;
+        release_fallbacks();
+    }
+
+    void* try_alloc(size_t bytes) {
+        if (bytes == 0) return nullptr;
         size_t a = (bytes + 255ull) & ~255ull;
         if (base1 && off1 + a <= cap1) {
             void* p = base1 + off1;
@@ -228,7 +237,11 @@ struct BumpArena {
             return p;
         }
         void* p = nullptr;
-        CUDA_CHECK(cudaMalloc(&p, a));
+        cudaError_t e = cudaMalloc(&p, a);
+        if (e != cudaSuccess || !p) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
         fallback_ptrs.push_back(p);
         return p;
     }
@@ -676,11 +689,12 @@ k_vis_flash_attn_tc_bf16(const __nv_bfloat16* __restrict__ Q,
 }
 
 // Vectorized uint4 in-place exact GELU (optional bias, D multiple of 8, zero % modulo!)
+// gridDim.x = N (up to 2^31-1), gridDim.y = ceil(D_u4 / 256) (<= 5) -> never hits 65535 gridDim.y cap!
 __global__ void k_vis_bias_gelu_v4(__nv_bfloat16* __restrict__ y,
                                    const __nv_bfloat16* __restrict__ bias,
                                    int N, int D_u4) {
-    const int row = blockIdx.y;
-    const int c4  = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.x;
+    const int c4  = blockIdx.y * blockDim.x + threadIdx.x;
     if (row >= N || c4 >= D_u4) return;
     uint4* yp = reinterpret_cast<uint4*>(y) + (size_t)row * D_u4 + c4;
     const uint4 yv = *yp;
@@ -982,7 +996,6 @@ bool MuseVisionEncoder::preprocess_image_bytes(const uint8_t* data, size_t len,
     out.patches_bf16.resize((size_t)n_patches * kVisPatchDim);
 
     const float scale = 2.0f / 255.0f;
-#pragma omp parallel for schedule(static) if(n_patches >= 128)
     for (int p = 0; p < n_patches; ++p) {
         const int gh = p / grid_w;
         const int gw = p - gh * grid_w;
@@ -1069,28 +1082,43 @@ bool MuseVisionEncoder::encode(const std::vector<PreprocessedImage>& images,
         return false;
     }
 
-    int total_patches = 0;
-    int total_merged  = 0;
+    constexpr int kMaxSingleImagePatches = kVisMaxImageTokens * kVisMerge * kVisMerge; // 16384
+    constexpr int kArenaChunkPatches     = 8192; // fits inside pre-allocated ws1+ws2 with 0 cudaMalloc
+    constexpr int64_t kMaxTotalMerged    = 262144;
+
+    int64_t all_patches = 0;
+    int64_t all_merged  = 0;
     for (const auto& img : images) {
-        total_patches += img.num_patches();
-        total_merged  += img.num_merged_tokens();
+        if (img.grid_t <= 0 || img.grid_h <= 0 || img.grid_w <= 0 ||
+            (img.grid_h % kVisMerge) != 0 || (img.grid_w % kVisMerge) != 0) {
+            err = "Invalid preprocessed image grid dimensions";
+            return false;
+        }
+        const int64_t np = (int64_t)img.grid_t * img.grid_h * img.grid_w;
+        if (np <= 0 || np > kMaxSingleImagePatches) {
+            err = "Image patch count exceeds per-image budget (max " +
+                  std::to_string(kMaxSingleImagePatches) + " patches)";
+            return false;
+        }
+        if (img.patches_bf16.size() != static_cast<size_t>(np) * kVisPatchDim) {
+            err = "Preprocessed image patch buffer size mismatch";
+            return false;
+        }
+        all_patches += np;
+        all_merged  += np / (kVisMerge * kVisMerge);
     }
-    if (total_patches <= 0 || total_merged <= 0) {
-        err = "No patches in images";
+    if (all_patches <= 0 || all_merged <= 0 || all_merged > kMaxTotalMerged) {
+        err = "Total vision token budget out of range";
         return false;
     }
 
-    // 1) Precompute CPU metadata & 64-query TC FlashAttention2 tiles
-    std::vector<int32_t> h_interp_idx((size_t)total_patches * 4);
-    std::vector<float>   h_interp_w((size_t)total_patches * 4);
-    std::vector<int32_t> h_win_idx;
-    h_win_idx.reserve(total_patches);
-    std::vector<int32_t> h_pos_row(total_patches), h_pos_col(total_patches);
-    std::vector<int32_t> h_shuffle_idx;
-    h_shuffle_idx.reserve(total_patches);
-    std::vector<VisTile> h_win_tiles, h_full_tiles;
-    h_win_tiles.reserve((total_patches + 63) / 64 + images.size() * 16);
-    h_full_tiles.reserve((total_patches + 63) / 64 + images.size());
+    const size_t total_out_bytes = static_cast<size_t>(all_merged) * kHidden * 2;
+    if (out_buf.bytes < total_out_bytes) {
+        if (!out_buf.try_alloc(total_out_bytes)) {
+            err = "Vision encoder VRAM exhausted allocating output buffer";
+            return false;
+        }
+    }
 
     auto axis_bilinear = [](int idx, int size, int side, int t[2], float w[2]) {
         float src = ((float)idx + 0.5f) * (float)side / (float)size - 0.5f;
@@ -1104,256 +1132,307 @@ bool MuseVisionEncoder::encode(const std::vector<PreprocessedImage>& images,
         if (r1 < 0 || r1 >= side) { t[1] = 0; w[1] = 0.0f; } else { t[1] = r1; w[1] = w1; }
     };
 
-    int patch_off = 0;
-    for (const auto& img : images) {
-        const int H = img.grid_h;
-        const int W = img.grid_w;
-        const int N = H * W;
-
-        const int pos_H = use_ij_pos_ ? H : W;
-        const int pos_W = use_ij_pos_ ? W : H;
-        for (int within = 0; within < N; ++within) {
-            int p = patch_off + within;
-            int r_idx = within / pos_W;
-            int c_idx = within % pos_W;
-            int rt[2], ct[2];
-            float rw[2], cw[2];
-            axis_bilinear(r_idx, pos_H, kVisPosSide, rt, rw);
-            axis_bilinear(c_idx, pos_W, kVisPosSide, ct, cw);
-            h_interp_idx[4 * p + 0] = rt[0] * kVisPosSide + ct[0];
-            h_interp_idx[4 * p + 1] = rt[0] * kVisPosSide + ct[1];
-            h_interp_idx[4 * p + 2] = rt[1] * kVisPosSide + ct[0];
-            h_interp_idx[4 * p + 3] = rt[1] * kVisPosSide + ct[1];
-            h_interp_w[4 * p + 0]   = rw[0] * cw[0];
-            h_interp_w[4 * p + 1]   = rw[0] * cw[1];
-            h_interp_w[4 * p + 2]   = rw[1] * cw[0];
-            h_interp_w[4 * p + 3]   = rw[1] * cw[1];
-            h_pos_row[p] = within / W;
-            h_pos_col[p] = within % W;
-        }
-
-        const int win_side = kVisPosSide; // 32
-        const int nwh = (H + win_side - 1) / win_side;
-        const int nww = (W + win_side - 1) / win_side;
-        const int img_win_start = (int)h_win_idx.size();
-        for (int wh = 0; wh < nwh; ++wh) {
-            for (int ww = 0; ww < nww; ++ww) {
-                int w_beg = (int)h_win_idx.size();
-                int r0 = wh * win_side, r1 = std::min(H, r0 + win_side);
-                int c0 = ww * win_side, c1 = std::min(W, c0 + win_side);
-                for (int r = r0; r < r1; ++r) {
-                    for (int c = c0; c < c1; ++c) {
-                        h_win_idx.push_back(patch_off + r * W + c);
-                    }
-                }
-                int w_end = (int)h_win_idx.size();
-                for (int q = w_beg; q < w_end; q += 64) {
-                    h_win_tiles.push_back(VisTile{w_beg, w_end, q});
-                }
-            }
-        }
-        const int img_win_end = (int)h_win_idx.size();
-        for (int q = img_win_start; q < img_win_end; q += 64) {
-            h_full_tiles.push_back(VisTile{img_win_start, img_win_end, q});
-        }
-
-        for (int mh = 0; mh < H / kVisMerge; ++mh) {
-            for (int mw = 0; mw < W / kVisMerge; ++mw) {
-                int r0 = mh * kVisMerge;
-                int c0 = mw * kVisMerge;
-                h_shuffle_idx.push_back(patch_off + (r0 + 0) * W + (c0 + 0));
-                h_shuffle_idx.push_back(patch_off + (r0 + 0) * W + (c0 + 1));
-                h_shuffle_idx.push_back(patch_off + (r0 + 1) * W + (c0 + 0));
-                h_shuffle_idx.push_back(patch_off + (r0 + 1) * W + (c0 + 1));
-            }
-        }
-        patch_off += N;
-    }
-
-    std::vector<int32_t> h_rev_idx(total_patches);
-    for (int i = 0; i < total_patches; ++i) h_rev_idx[h_win_idx[i]] = i;
-
     float inv_freq[24];
     for (int k = 0; k < 24; ++k) {
         inv_freq[k] = 1.0f / std::pow(kVisRopeTheta, (float)(2 * k) / 48.0f);
     }
-    std::vector<float> h_cos((size_t)total_patches * 48);
-    std::vector<float> h_sin((size_t)total_patches * 48);
-#pragma omp parallel for schedule(static) if(total_patches >= 256)
-    for (int i = 0; i < total_patches; ++i) {
-        int orig = h_win_idx[i];
-        float p0 = (float)(h_pos_col[orig] + 1);
-        float p1 = (float)(h_pos_row[orig] + 1);
-        float* crow = h_cos.data() + (size_t)i * 48;
-        float* srow = h_sin.data() + (size_t)i * 48;
-        for (int k = 0; k < 24; ++k) {
-            float a0 = p0 * inv_freq[k];
-            float a1 = p1 * inv_freq[k];
-            crow[k]      = std::cos(a0);
-            srow[k]      = std::sin(a0);
-            crow[24 + k] = std::cos(a1);
-            srow[24 + k] = std::sin(a1);
-        }
-    }
 
-    // 2) Pack ALL H2D payloads into ONE contiguous staging buffer -> 1 single cudaMemcpyAsync!
     auto align256 = [](size_t x) -> size_t { return (x + 255ull) & ~255ull; };
-    const size_t b_pix     = (size_t)total_patches * kVisPatchDim * 2;
-    const size_t b_iidx    = (size_t)total_patches * 4 * sizeof(int32_t);
-    const size_t b_iw      = (size_t)total_patches * 4 * sizeof(float);
-    const size_t b_widx    = (size_t)total_patches * sizeof(int32_t);
-    const size_t b_ridx    = (size_t)total_patches * sizeof(int32_t);
-    const size_t b_sidx    = (size_t)total_patches * sizeof(int32_t);
-    const size_t b_wtiles  = h_win_tiles.size() * sizeof(VisTile);
-    const size_t b_ftiles  = h_full_tiles.size() * sizeof(VisTile);
-    const size_t b_cos     = (size_t)total_patches * 48 * sizeof(float);
-    const size_t b_sin     = (size_t)total_patches * 48 * sizeof(float);
+    const int chunk_patch_limit = (ws1 && ws2 && (ws1_bytes + ws2_bytes) >= (384ull << 20))
+                                      ? kArenaChunkPatches
+                                      : kMaxSingleImagePatches;
 
-    size_t h2d_off = 0;
-    auto reserve_off = [&](size_t b) -> size_t { size_t o = h2d_off; h2d_off += align256(b); return o; };
-    const size_t o_pix    = reserve_off(b_pix);
-    const size_t o_iidx   = reserve_off(b_iidx);
-    const size_t o_iw     = reserve_off(b_iw);
-    const size_t o_widx   = reserve_off(b_widx);
-    const size_t o_ridx   = reserve_off(b_ridx);
-    const size_t o_sidx   = reserve_off(b_sidx);
-    const size_t o_wtiles = reserve_off(b_wtiles);
-    const size_t o_ftiles = reserve_off(b_ftiles);
-    const size_t o_cos    = reserve_off(b_cos);
-    const size_t o_sin    = reserve_off(b_sin);
-
-    std::vector<uint8_t> h_pack(h2d_off);
-    {
-        size_t poff = 0;
-        for (const auto& img : images) {
-            size_t nb = (size_t)img.num_patches() * kVisPatchDim * 2;
-            std::memcpy(h_pack.data() + o_pix + poff, img.patches_bf16.data(), nb);
-            poff += nb;
-        }
-        std::memcpy(h_pack.data() + o_iidx,   h_interp_idx.data(), b_iidx);
-        std::memcpy(h_pack.data() + o_iw,     h_interp_w.data(),   b_iw);
-        std::memcpy(h_pack.data() + o_widx,   h_win_idx.data(),    b_widx);
-        std::memcpy(h_pack.data() + o_ridx,   h_rev_idx.data(),    b_ridx);
-        std::memcpy(h_pack.data() + o_sidx,   h_shuffle_idx.data(),b_sidx);
-        std::memcpy(h_pack.data() + o_wtiles, h_win_tiles.data(),  b_wtiles);
-        std::memcpy(h_pack.data() + o_ftiles, h_full_tiles.data(), b_ftiles);
-        std::memcpy(h_pack.data() + o_cos,    h_cos.data(),        b_cos);
-        std::memcpy(h_pack.data() + o_sin,    h_sin.data(),        b_sin);
-    }
-
-    // Sub-allocate GPU workspace from pre-allocated engine arenas (zero cudaMalloc/cudaFree!)
     BumpArena arena;
     arena.base1 = static_cast<uint8_t*>(ws1); arena.cap1 = ws1_bytes;
     arena.base2 = static_cast<uint8_t*>(ws2); arena.cap2 = ws2_bytes;
 
-    const size_t mlp_bytes = std::max((size_t)total_patches * kVisInter * 2,
-                                      (size_t)total_merged  * kVisOutDim * 2);
-    const size_t qkv_bytes = std::max((size_t)total_patches * 3 * kVisHidden * 2,
-                                      (size_t)total_merged  * 2 * kVisProjHidden * 2);
+    size_t img_beg = 0;
+    size_t merged_out_off = 0;
+    while (img_beg < images.size()) {
+        size_t img_end = img_beg;
+        int chunk_patches = 0;
+        int chunk_merged  = 0;
+        while (img_end < images.size()) {
+            const int np = images[img_end].num_patches();
+            if (img_end > img_beg && chunk_patches + np > chunk_patch_limit) break;
+            chunk_patches += np;
+            chunk_merged  += images[img_end].num_merged_tokens();
+            ++img_end;
+        }
 
-    auto* d_mlp  = static_cast<__nv_bfloat16*>(arena.alloc(mlp_bytes));
-    auto* d_qkv  = static_cast<__nv_bfloat16*>(arena.alloc(qkv_bytes));
-    auto* d_pack = static_cast<uint8_t*>(arena.alloc(h2d_off));
-    auto* d_x    = static_cast<__nv_bfloat16*>(arena.alloc((size_t)total_patches * kVisHidden * 2));
-    auto* d_x2   = static_cast<__nv_bfloat16*>(arena.alloc((size_t)total_patches * kVisHidden * 2));
-    auto* d_q    = static_cast<__nv_bfloat16*>(arena.alloc((size_t)total_patches * kVisHidden * 2));
-    auto* d_k    = static_cast<__nv_bfloat16*>(arena.alloc((size_t)total_patches * kVisHidden * 2));
-    auto* d_v    = static_cast<__nv_bfloat16*>(arena.alloc((size_t)total_patches * kVisHidden * 2));
+        // 1) Precompute CPU metadata & 64-query TC FlashAttention2 tiles for this chunk
+        std::vector<int32_t> h_interp_idx((size_t)chunk_patches * 4);
+        std::vector<float>   h_interp_w((size_t)chunk_patches * 4);
+        std::vector<int32_t> h_win_idx;
+        h_win_idx.reserve(chunk_patches);
+        std::vector<int32_t> h_pos_row(chunk_patches), h_pos_col(chunk_patches);
+        std::vector<int32_t> h_shuffle_idx;
+        h_shuffle_idx.reserve(chunk_patches);
+        std::vector<VisTile> h_win_tiles, h_full_tiles;
+        const size_t n_chunk_imgs = img_end - img_beg;
+        h_win_tiles.reserve((chunk_patches + 63) / 64 + n_chunk_imgs * 16);
+        h_full_tiles.reserve((chunk_patches + 63) / 64 + n_chunk_imgs);
 
-    CUDA_CHECK(cudaMemcpyAsync(d_pack, h_pack.data(), h2d_off, cudaMemcpyHostToDevice, stream));
+        int patch_off = 0;
+        for (size_t ii = img_beg; ii < img_end; ++ii) {
+            const auto& img = images[ii];
+            const int H = img.grid_h;
+            const int W = img.grid_w;
+            const int N = H * W;
 
-    const auto* d_pix        = reinterpret_cast<const __nv_bfloat16*>(d_pack + o_pix);
-    const auto* d_interp_idx = reinterpret_cast<const int32_t*>(d_pack + o_iidx);
-    const auto* d_interp_w   = reinterpret_cast<const float*>(d_pack + o_iw);
-    const auto* d_win_idx    = reinterpret_cast<const int32_t*>(d_pack + o_widx);
-    const auto* d_rev_idx    = reinterpret_cast<const int32_t*>(d_pack + o_ridx);
-    const auto* d_shuf_idx   = reinterpret_cast<const int32_t*>(d_pack + o_sidx);
-    const auto* d_win_tiles  = reinterpret_cast<const VisTile*>(d_pack + o_wtiles);
-    const auto* d_full_tiles = reinterpret_cast<const VisTile*>(d_pack + o_ftiles);
-    const auto* d_cos        = reinterpret_cast<const float*>(d_pack + o_cos);
-    const auto* d_sin        = reinterpret_cast<const float*>(d_pack + o_sin);
+            const int pos_H = use_ij_pos_ ? H : W;
+            const int pos_W = use_ij_pos_ ? W : H;
+            for (int within = 0; within < N; ++within) {
+                int p = patch_off + within;
+                int r_idx = within / pos_W;
+                int c_idx = within % pos_W;
+                int rt[2], ct[2];
+                float rw[2], cw[2];
+                axis_bilinear(r_idx, pos_H, kVisPosSide, rt, rw);
+                axis_bilinear(c_idx, pos_W, kVisPosSide, ct, cw);
+                h_interp_idx[4 * p + 0] = rt[0] * kVisPosSide + ct[0];
+                h_interp_idx[4 * p + 1] = rt[0] * kVisPosSide + ct[1];
+                h_interp_idx[4 * p + 2] = rt[1] * kVisPosSide + ct[0];
+                h_interp_idx[4 * p + 3] = rt[1] * kVisPosSide + ct[1];
+                h_interp_w[4 * p + 0]   = rw[0] * cw[0];
+                h_interp_w[4 * p + 1]   = rw[0] * cw[1];
+                h_interp_w[4 * p + 2]   = rw[1] * cw[0];
+                h_interp_w[4 * p + 3]   = rw[1] * cw[1];
+                h_pos_row[p] = within / W;
+                h_pos_col[p] = within % W;
+            }
 
-    // 3) Patch Embedder + Bilinear Pos Emb + ln_pre + Window Permute
-    bf16_linear(patch_embed_w_, d_pix, d_x2, total_patches, kVisHidden, kVisPatchDim, stream);
-    k_vis_add_pos_emb<<<total_patches, 256, 0, stream>>>(
-        d_x2, pos_emb_table_, d_interp_idx, d_interp_w, total_patches, kVisHidden);
-    k_vis_layernorm_bf16<<<total_patches, 192, 0, stream>>>(
-        d_x2, ln_pre_w_, ln_pre_b_, d_x2, total_patches, kVisLnEps);
-    k_vis_gather_rows<<<total_patches, 192, 0, stream>>>(
-        d_x2, d_win_idx, d_x, total_patches, kVisHidden);
+            const int win_side = kVisPosSide; // 32
+            const int nwh = (H + win_side - 1) / win_side;
+            const int nww = (W + win_side - 1) / win_side;
+            const int img_win_start = (int)h_win_idx.size();
+            for (int wh = 0; wh < nwh; ++wh) {
+                for (int ww = 0; ww < nww; ++ww) {
+                    int w_beg = (int)h_win_idx.size();
+                    int r0 = wh * win_side, r1 = std::min(H, r0 + win_side);
+                    int c0 = ww * win_side, c1 = std::min(W, c0 + win_side);
+                    for (int r = r0; r < r1; ++r) {
+                        for (int c = c0; c < c1; ++c) {
+                            h_win_idx.push_back(patch_off + r * W + c);
+                        }
+                    }
+                    int w_end = (int)h_win_idx.size();
+                    for (int q = w_beg; q < w_end; q += 64) {
+                        h_win_tiles.push_back(VisTile{w_beg, w_end, q});
+                    }
+                }
+            }
+            const int img_win_end = (int)h_win_idx.size();
+            for (int q = img_win_start; q < img_win_end; q += 64) {
+                h_full_tiles.push_back(VisTile{img_win_start, img_win_end, q});
+            }
 
-    // 4) 50 Vision Encoder Layers (TC FlashAttention-2 + Fused Bias/Residual/LayerNorm + Vectorized GELU)
-    const dim3 win_grid((int)h_win_tiles.size(),  kVisHeads);
-    const dim3 full_grid((int)h_full_tiles.size(), kVisHeads);
-    constexpr int kInterU4 = kVisInter >> 3; // 1120
-    const dim3 mlp_gelu_grid((kInterU4 + 255) / 256, total_patches);
+            for (int mh = 0; mh < H / kVisMerge; ++mh) {
+                for (int mw = 0; mw < W / kVisMerge; ++mw) {
+                    int r0 = mh * kVisMerge;
+                    int c0 = mw * kVisMerge;
+                    h_shuffle_idx.push_back(patch_off + (r0 + 0) * W + (c0 + 0));
+                    h_shuffle_idx.push_back(patch_off + (r0 + 0) * W + (c0 + 1));
+                    h_shuffle_idx.push_back(patch_off + (r0 + 1) * W + (c0 + 0));
+                    h_shuffle_idx.push_back(patch_off + (r0 + 1) * W + (c0 + 1));
+                }
+            }
+            patch_off += N;
+        }
 
-    // Layer 0 initial norm1
-    k_vis_layernorm_bf16<<<total_patches, 192, 0, stream>>>(
-        d_x, layers_[0].norm1_w, layers_[0].norm1_b, d_x2, total_patches, kVisLnEps);
+        std::vector<int32_t> h_rev_idx(chunk_patches);
+        for (int i = 0; i < chunk_patches; ++i) h_rev_idx[h_win_idx[i]] = i;
 
-    for (int l = 0; l < kVisLayers; ++l) {
-        const auto& lw = layers_[l];
-        const bool is_full = is_vis_full_layer(l);
+        std::vector<float> h_cos((size_t)chunk_patches * 48);
+        std::vector<float> h_sin((size_t)chunk_patches * 48);
+        for (int i = 0; i < chunk_patches; ++i) {
+            int orig = h_win_idx[i];
+            float p0 = (float)(h_pos_col[orig] + 1);
+            float p1 = (float)(h_pos_row[orig] + 1);
+            float* crow = h_cos.data() + (size_t)i * 48;
+            float* srow = h_sin.data() + (size_t)i * 48;
+            for (int k = 0; k < 24; ++k) {
+                float a0 = p0 * inv_freq[k];
+                float a1 = p1 * inv_freq[k];
+                crow[k]      = std::cos(a0);
+                srow[k]      = std::sin(a0);
+                crow[24 + k] = std::cos(a1);
+                srow[24 + k] = std::sin(a1);
+            }
+        }
 
-        // Attention branch (d_x2 already holds norm1(d_x)!)
-        bf16_linear(lw.qkv_w, d_x2, d_qkv, total_patches, 3 * kVisHidden, kVisHidden, stream);
-        k_vis_qkv_bias_rope<<<total_patches, 768, 0, stream>>>(
-            d_qkv, lw.qkv_b, d_cos, d_sin, d_q, d_k, d_v, total_patches);
-        k_vis_flash_attn_tc_bf16<<<is_full ? full_grid : win_grid, 128, 0, stream>>>(
-            d_q, d_k, d_v, d_x2, is_full ? d_full_tiles : d_win_tiles);
-        bf16_linear(lw.proj_w, d_x2, d_q, total_patches, kVisHidden, kVisHidden, stream);
+        // 2) Pack ALL H2D payloads into ONE contiguous staging buffer -> 1 single cudaMemcpyAsync!
+        const size_t b_pix     = (size_t)chunk_patches * kVisPatchDim * 2;
+        const size_t b_iidx    = (size_t)chunk_patches * 4 * sizeof(int32_t);
+        const size_t b_iw      = (size_t)chunk_patches * 4 * sizeof(float);
+        const size_t b_widx    = (size_t)chunk_patches * sizeof(int32_t);
+        const size_t b_ridx    = (size_t)chunk_patches * sizeof(int32_t);
+        const size_t b_sidx    = (size_t)chunk_patches * sizeof(int32_t);
+        const size_t b_wtiles  = h_win_tiles.size() * sizeof(VisTile);
+        const size_t b_ftiles  = h_full_tiles.size() * sizeof(VisTile);
+        const size_t b_cos     = (size_t)chunk_patches * 48 * sizeof(float);
+        const size_t b_sin     = (size_t)chunk_patches * 48 * sizeof(float);
 
-        // Fused proj_b + residual add + norm2 -> d_x2!
-        k_vis_bias_res_layernorm_bf16<<<total_patches, 192, 0, stream>>>(
-            d_x, d_q, lw.proj_b, lw.norm2_w, lw.norm2_b, d_x2, total_patches, kVisLnEps);
+        size_t h2d_off = 0;
+        auto reserve_off = [&](size_t b) -> size_t { size_t o = h2d_off; h2d_off += align256(b); return o; };
+        const size_t o_pix    = reserve_off(b_pix);
+        const size_t o_iidx   = reserve_off(b_iidx);
+        const size_t o_iw     = reserve_off(b_iw);
+        const size_t o_widx   = reserve_off(b_widx);
+        const size_t o_ridx   = reserve_off(b_ridx);
+        const size_t o_sidx   = reserve_off(b_sidx);
+        const size_t o_wtiles = reserve_off(b_wtiles);
+        const size_t o_ftiles = reserve_off(b_ftiles);
+        const size_t o_cos    = reserve_off(b_cos);
+        const size_t o_sin    = reserve_off(b_sin);
 
-        // MLP branch
-        bf16_linear(lw.fc1_w, d_x2, d_mlp, total_patches, kVisInter, kVisHidden, stream);
-        k_vis_bias_gelu_v4<<<mlp_gelu_grid, 256, 0, stream>>>(d_mlp, lw.fc1_b, total_patches, kInterU4);
-        bf16_linear(lw.fc2_w, d_mlp, d_x2, total_patches, kVisHidden, kVisInter, stream);
+        std::vector<uint8_t> h_pack(h2d_off);
+        {
+            size_t poff = 0;
+            for (size_t ii = img_beg; ii < img_end; ++ii) {
+                const auto& img = images[ii];
+                size_t nb = (size_t)img.num_patches() * kVisPatchDim * 2;
+                std::memcpy(h_pack.data() + o_pix + poff, img.patches_bf16.data(), nb);
+                poff += nb;
+            }
+            std::memcpy(h_pack.data() + o_iidx,   h_interp_idx.data(), b_iidx);
+            std::memcpy(h_pack.data() + o_iw,     h_interp_w.data(),   b_iw);
+            std::memcpy(h_pack.data() + o_widx,   h_win_idx.data(),    b_widx);
+            std::memcpy(h_pack.data() + o_ridx,   h_rev_idx.data(),    b_ridx);
+            std::memcpy(h_pack.data() + o_sidx,   h_shuffle_idx.data(),b_sidx);
+            std::memcpy(h_pack.data() + o_wtiles, h_win_tiles.data(),  b_wtiles);
+            std::memcpy(h_pack.data() + o_ftiles, h_full_tiles.data(), b_ftiles);
+            std::memcpy(h_pack.data() + o_cos,    h_cos.data(),        b_cos);
+            std::memcpy(h_pack.data() + o_sin,    h_sin.data(),        b_sin);
+        }
 
-        // Fused fc2_b + residual add + next layer's norm1 (if l+1 < kVisLayers)!
-        const __nv_bfloat16* nxt_w = (l + 1 < kVisLayers) ? layers_[l + 1].norm1_w : nullptr;
-        const __nv_bfloat16* nxt_b = (l + 1 < kVisLayers) ? layers_[l + 1].norm1_b : nullptr;
-        k_vis_bias_res_layernorm_bf16<<<total_patches, 192, 0, stream>>>(
-            d_x, d_x2, lw.fc2_b, nxt_w, nxt_b, (l + 1 < kVisLayers) ? d_x2 : nullptr, total_patches, kVisLnEps);
+        // Sub-allocate GPU workspace from pre-allocated engine arenas (clean false on OOM, never std::exit!)
+        arena.reset();
+        const size_t mlp_bytes = std::max((size_t)chunk_patches * kVisInter * 2,
+                                          (size_t)chunk_merged  * kVisOutDim * 2);
+        const size_t qkv_bytes = std::max((size_t)chunk_patches * 3 * kVisHidden * 2,
+                                          (size_t)chunk_merged  * 2 * kVisProjHidden * 2);
+
+        auto* d_mlp  = static_cast<__nv_bfloat16*>(arena.try_alloc(mlp_bytes));
+        auto* d_qkv  = static_cast<__nv_bfloat16*>(arena.try_alloc(qkv_bytes));
+        auto* d_pack = static_cast<uint8_t*>(arena.try_alloc(h2d_off));
+        auto* d_x    = static_cast<__nv_bfloat16*>(arena.try_alloc((size_t)chunk_patches * kVisHidden * 2));
+        auto* d_x2   = static_cast<__nv_bfloat16*>(arena.try_alloc((size_t)chunk_patches * kVisHidden * 2));
+        auto* d_q    = static_cast<__nv_bfloat16*>(arena.try_alloc((size_t)chunk_patches * kVisHidden * 2));
+        auto* d_k    = static_cast<__nv_bfloat16*>(arena.try_alloc((size_t)chunk_patches * kVisHidden * 2));
+        auto* d_v    = static_cast<__nv_bfloat16*>(arena.try_alloc((size_t)chunk_patches * kVisHidden * 2));
+        if (!d_mlp || !d_qkv || !d_pack || !d_x || !d_x2 || !d_q || !d_k || !d_v) {
+            out_buf.free();
+            err = "Vision encoder VRAM exhausted (image/patch budget exceeds available arena capacity)";
+            return false;
+        }
+
+        cudaError_t ce = cudaMemcpyAsync(d_pack, h_pack.data(), h2d_off, cudaMemcpyHostToDevice, stream);
+        if (ce != cudaSuccess) {
+            out_buf.free();
+            err = std::string("Vision encoder H2D copy failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+
+        const auto* d_pix        = reinterpret_cast<const __nv_bfloat16*>(d_pack + o_pix);
+        const auto* d_interp_idx = reinterpret_cast<const int32_t*>(d_pack + o_iidx);
+        const auto* d_interp_w   = reinterpret_cast<const float*>(d_pack + o_iw);
+        const auto* d_win_idx    = reinterpret_cast<const int32_t*>(d_pack + o_widx);
+        const auto* d_rev_idx    = reinterpret_cast<const int32_t*>(d_pack + o_ridx);
+        const auto* d_shuf_idx   = reinterpret_cast<const int32_t*>(d_pack + o_sidx);
+        const auto* d_win_tiles  = reinterpret_cast<const VisTile*>(d_pack + o_wtiles);
+        const auto* d_full_tiles = reinterpret_cast<const VisTile*>(d_pack + o_ftiles);
+        const auto* d_cos        = reinterpret_cast<const float*>(d_pack + o_cos);
+        const auto* d_sin        = reinterpret_cast<const float*>(d_pack + o_sin);
+
+        // 3) Patch Embedder + Bilinear Pos Emb + ln_pre + Window Permute
+        bf16_linear(patch_embed_w_, d_pix, d_x2, chunk_patches, kVisHidden, kVisPatchDim, stream);
+        k_vis_add_pos_emb<<<chunk_patches, 256, 0, stream>>>(
+            d_x2, pos_emb_table_, d_interp_idx, d_interp_w, chunk_patches, kVisHidden);
+        k_vis_layernorm_bf16<<<chunk_patches, 192, 0, stream>>>(
+            d_x2, ln_pre_w_, ln_pre_b_, d_x2, chunk_patches, kVisLnEps);
+        k_vis_gather_rows<<<chunk_patches, 192, 0, stream>>>(
+            d_x2, d_win_idx, d_x, chunk_patches, kVisHidden);
+
+        // 4) 50 Vision Encoder Layers (TC FlashAttention-2 + Fused Bias/Residual/LayerNorm + Vectorized GELU)
+        const dim3 win_grid((int)h_win_tiles.size(),  kVisHeads);
+        const dim3 full_grid((int)h_full_tiles.size(), kVisHeads);
+        constexpr int kInterU4 = kVisInter >> 3; // 1120
+        const dim3 mlp_gelu_grid(chunk_patches, (kInterU4 + 255) / 256);
+
+        // Layer 0 initial norm1
+        k_vis_layernorm_bf16<<<chunk_patches, 192, 0, stream>>>(
+            d_x, layers_[0].norm1_w, layers_[0].norm1_b, d_x2, chunk_patches, kVisLnEps);
+
+        for (int l = 0; l < kVisLayers; ++l) {
+            const auto& lw = layers_[l];
+            const bool is_full = is_vis_full_layer(l);
+
+            // Attention branch (d_x2 already holds norm1(d_x)!)
+            bf16_linear(lw.qkv_w, d_x2, d_qkv, chunk_patches, 3 * kVisHidden, kVisHidden, stream);
+            k_vis_qkv_bias_rope<<<chunk_patches, 768, 0, stream>>>(
+                d_qkv, lw.qkv_b, d_cos, d_sin, d_q, d_k, d_v, chunk_patches);
+            k_vis_flash_attn_tc_bf16<<<is_full ? full_grid : win_grid, 128, 0, stream>>>(
+                d_q, d_k, d_v, d_x2, is_full ? d_full_tiles : d_win_tiles);
+            bf16_linear(lw.proj_w, d_x2, d_q, chunk_patches, kVisHidden, kVisHidden, stream);
+
+            // Fused proj_b + residual add + norm2 -> d_x2!
+            k_vis_bias_res_layernorm_bf16<<<chunk_patches, 192, 0, stream>>>(
+                d_x, d_q, lw.proj_b, lw.norm2_w, lw.norm2_b, d_x2, chunk_patches, kVisLnEps);
+
+            // MLP branch
+            bf16_linear(lw.fc1_w, d_x2, d_mlp, chunk_patches, kVisInter, kVisHidden, stream);
+            k_vis_bias_gelu_v4<<<mlp_gelu_grid, 256, 0, stream>>>(d_mlp, lw.fc1_b, chunk_patches, kInterU4);
+            bf16_linear(lw.fc2_w, d_mlp, d_x2, chunk_patches, kVisHidden, kVisInter, stream);
+
+            // Fused fc2_b + residual add + next layer's norm1 (if l+1 < kVisLayers)!
+            const __nv_bfloat16* nxt_w = (l + 1 < kVisLayers) ? layers_[l + 1].norm1_w : nullptr;
+            const __nv_bfloat16* nxt_b = (l + 1 < kVisLayers) ? layers_[l + 1].norm1_b : nullptr;
+            k_vis_bias_res_layernorm_bf16<<<chunk_patches, 192, 0, stream>>>(
+                d_x, d_x2, lw.fc2_b, nxt_w, nxt_b, (l + 1 < kVisLayers) ? d_x2 : nullptr, chunk_patches, kVisLnEps);
+        }
+
+        // 5) Reverse Window Un-permute + ln_post + 2x2 pixel_shuffle + Double-GELU Adapter + Projection + RMSNorm
+        k_vis_gather_rows<<<chunk_patches, 192, 0, stream>>>(
+            d_x, d_rev_idx, d_x2, chunk_patches, kVisHidden);
+        k_vis_layernorm_bf16<<<chunk_patches, 192, 0, stream>>>(
+            d_x2, ln_post_w_, ln_post_b_, d_x2, chunk_patches, kVisLnEps);
+
+        // Alias d_mlp for d_shuf [chunk_merged, 6144] and d_qkv for d_ad1/d_ad2 [chunk_merged, 4096]!
+        __nv_bfloat16* d_shuf = d_mlp;
+        __nv_bfloat16* d_ad1  = d_qkv;
+        __nv_bfloat16* d_ad2  = d_qkv + (size_t)chunk_merged * kVisProjHidden;
+
+        k_vis_pixel_shuffle<<<chunk_merged, 256, 0, stream>>>(
+            d_x2, d_shuf_idx, d_shuf, chunk_merged);
+
+        constexpr int kProjU4 = kVisProjHidden >> 3; // 512
+        const dim3 ad_gelu_grid(chunk_merged, (kProjU4 + 255) / 256);
+
+        bf16_linear(adapter_fc1_w_, d_shuf, d_ad1, chunk_merged, kVisProjHidden, kVisOutDim, stream);
+        k_vis_bias_gelu_v4<<<ad_gelu_grid, 256, 0, stream>>>(d_ad1, nullptr, chunk_merged, kProjU4);
+
+        bf16_linear(adapter_fc2_w_, d_ad1, d_ad2, chunk_merged, kVisProjHidden, kVisProjHidden, stream);
+        k_vis_bias_gelu_v4<<<ad_gelu_grid, 256, 0, stream>>>(d_ad2, nullptr, chunk_merged, kProjU4);
+
+        __nv_bfloat16* dst_chunk = out_buf.as<__nv_bfloat16>() + merged_out_off * kHidden;
+        bf16_linear(projection_w_, d_ad2, dst_chunk, chunk_merged, kHidden, kVisProjHidden, stream);
+        k_vis_rmsnorm_weightless<<<chunk_merged, 256, 0, stream>>>(
+            dst_chunk, chunk_merged, kHidden, kRmsEps);
+
+        ce = cudaGetLastError();
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+        if (ce != cudaSuccess) {
+            out_buf.free();
+            err = std::string("Vision encoder CUDA execution failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+
+        merged_out_off += static_cast<size_t>(chunk_merged);
+        img_beg = img_end;
     }
 
-    // 5) Reverse Window Un-permute + ln_post + 2x2 pixel_shuffle + Double-GELU Adapter + Projection + RMSNorm
-    k_vis_gather_rows<<<total_patches, 192, 0, stream>>>(
-        d_x, d_rev_idx, d_x2, total_patches, kVisHidden);
-    k_vis_layernorm_bf16<<<total_patches, 192, 0, stream>>>(
-        d_x2, ln_post_w_, ln_post_b_, d_x2, total_patches, kVisLnEps);
-
-    // Alias d_mlp for d_shuf [total_merged, 6144] and d_qkv for d_ad1/d_ad2 [total_merged, 4096]!
-    __nv_bfloat16* d_shuf = d_mlp;
-    __nv_bfloat16* d_ad1  = d_qkv;
-    __nv_bfloat16* d_ad2  = d_qkv + (size_t)total_merged * kVisProjHidden;
-
-    k_vis_pixel_shuffle<<<total_merged, 256, 0, stream>>>(
-        d_x2, d_shuf_idx, d_shuf, total_merged);
-
-    constexpr int kProjU4 = kVisProjHidden >> 3; // 512
-    const dim3 ad_gelu_grid((kProjU4 + 255) / 256, total_merged);
-
-    bf16_linear(adapter_fc1_w_, d_shuf, d_ad1, total_merged, kVisProjHidden, kVisOutDim, stream);
-    k_vis_bias_gelu_v4<<<ad_gelu_grid, 256, 0, stream>>>(d_ad1, nullptr, total_merged, kProjU4);
-
-    bf16_linear(adapter_fc2_w_, d_ad1, d_ad2, total_merged, kVisProjHidden, kVisProjHidden, stream);
-    k_vis_bias_gelu_v4<<<ad_gelu_grid, 256, 0, stream>>>(d_ad2, nullptr, total_merged, kProjU4);
-
-    const size_t out_bytes = (size_t)total_merged * kHidden * 2;
-    if (out_buf.bytes < out_bytes) {
-        out_buf.free();
-        out_buf.alloc(out_bytes);
-    }
-    bf16_linear(projection_w_, d_ad2, out_buf.as<__nv_bfloat16>(), total_merged, kHidden, kVisProjHidden, stream);
-    k_vis_rmsnorm_weightless<<<total_merged, 256, 0, stream>>>(
-        out_buf.as<__nv_bfloat16>(), total_merged, kHidden, kRmsEps);
-
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    out_total_tokens = total_merged;
+    out_total_tokens = static_cast<int>(all_merged);
     return true;
 }
 

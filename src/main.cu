@@ -14,7 +14,11 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -25,9 +29,30 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
+
+volatile sig_atomic_t g_shutdown_requested = 0;
+int g_shutdown_pipe_w = -1;
+
+void async_safe_sig_handler(int) {
+    g_shutdown_requested = 1;
+    int fd = g_shutdown_pipe_w;
+    if (fd >= 0) {
+        const char b = 1;
+        ssize_t r = ::write(fd, &b, 1);
+        (void)r;
+    }
+}
+
+bool validate_token_ids(const std::vector<int32_t>& ids) {
+    for (int32_t tid : ids) {
+        if (tid < 0 || tid >= pico::kVocab) return false;
+    }
+    return true;
+}
 
 void print_usage(const char* prog) {
     fprintf(stderr,
@@ -338,6 +363,11 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
                                     write_all_fd(c.fd, "ERR empty_prompt\n");
                                     ::close(c.fd);
                                     c.fd = -1;
+                                } else if (!validate_token_ids(qr.prompt_ids) ||
+                                           !validate_token_ids(qr.sp.stop_token_ids)) {
+                                    write_all_fd(c.fd, "ERR invalid_token_id\n");
+                                    ::close(c.fd);
+                                    c.fd = -1;
                                 } else if ((int)qr.prompt_ids.size() + ctx_margin >= eng.config().max_context) {
                                     char ebuf[160];
                                     int n = std::snprintf(ebuf, sizeof(ebuf),
@@ -378,6 +408,13 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
                         c.breq_pending.prompt_ids.resize((size_t)c.breq_n_prompt);
                         std::memcpy(c.breq_pending.prompt_ids.data(), p,
                                     (size_t)c.breq_n_prompt * sizeof(int32_t));
+                        if (!validate_token_ids(c.breq_pending.prompt_ids) ||
+                            !validate_token_ids(c.breq_pending.sp.stop_token_ids)) {
+                            write_all_fd(c.fd, "ERR invalid_token_id\n");
+                            ::close(c.fd);
+                            c.fd = -1;
+                            break;
+                        }
                         c.cursor += need;
                         if (c.cursor == c.in_buf.size()) {
                             c.in_buf.clear();
@@ -608,6 +645,18 @@ int run_unix_daemon(pico::Engine& eng, const std::string& sock_path) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef __GLIBC__
+    // Prevent 111-arena glibc RSS/swap bloat on multi-core Thor when launched without wrapper env.
+    if (!std::getenv("MALLOC_ARENA_MAX")) {
+        ::mallopt(M_ARENA_MAX, 2);
+    }
+    if (!std::getenv("MALLOC_MMAP_THRESHOLD_")) {
+        ::mallopt(M_MMAP_THRESHOLD, 131072);
+    }
+    if (!std::getenv("MALLOC_TRIM_THRESHOLD_")) {
+        ::mallopt(M_TRIM_THRESHOLD, 131072);
+    }
+#endif
     pico::EngineConfig cfg;
     bool test_kernels = false;
     bool test_prefix  = false;
@@ -962,12 +1011,25 @@ int main(int argc, char** argv) {
 
     if (serve_http) {
         signal(SIGPIPE, SIG_IGN);
-        static pico_http::PicoHttpServer* g_http_srv = nullptr;
-        auto sig_handler = [](int) {
-            if (g_http_srv) g_http_srv->stop();
-        };
-        signal(SIGINT, sig_handler);
-        signal(SIGTERM, sig_handler);
+
+        int sig_pipe[2] = {-1, -1};
+        if (::pipe(sig_pipe) == 0) {
+            for (int i = 0; i < 2; ++i) {
+                int fl = ::fcntl(sig_pipe[i], F_GETFL, 0);
+                if (fl >= 0) ::fcntl(sig_pipe[i], F_SETFL, fl | O_NONBLOCK);
+                int fdfl = ::fcntl(sig_pipe[i], F_GETFD, 0);
+                if (fdfl >= 0) ::fcntl(sig_pipe[i], F_SETFD, fdfl | FD_CLOEXEC);
+            }
+        }
+        g_shutdown_requested = 0;
+        g_shutdown_pipe_w = sig_pipe[1];
+
+        struct sigaction sa{};
+        sa.sa_handler = async_safe_sig_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        ::sigaction(SIGINT, &sa, nullptr);
+        ::sigaction(SIGTERM, &sa, nullptr);
 
         pico_http::PicoEngineRunner runner(eng, http_alias);
         runner.start();
@@ -995,6 +1057,9 @@ int main(int argc, char** argv) {
             std::string loaded_key, key_err;
             if (!pico_sec::load_key_file(hcfg.api_key_file, loaded_key, key_err, true)) {
                 fprintf(stderr, "[pico-qwen4-http] FATAL: invalid --api-key-file: %s\n", key_err.c_str());
+                g_shutdown_pipe_w = -1;
+                if (sig_pipe[0] >= 0) ::close(sig_pipe[0]);
+                if (sig_pipe[1] >= 0) ::close(sig_pipe[1]);
                 runner.stop();
                 return 1;
             }
@@ -1009,13 +1074,42 @@ int main(int argc, char** argv) {
         int rc = 0;
         try {
             pico_http::PicoHttpServer srv(runner, std::move(hcfg));
-            g_http_srv = &srv;
+            std::atomic<bool> watcher_exit{false};
+            std::thread sig_watcher([&]() {
+                while (!watcher_exit.load(std::memory_order_acquire)) {
+                    if (g_shutdown_requested) break;
+                    if (sig_pipe[0] >= 0) {
+                        pollfd pfd{sig_pipe[0], POLLIN, 0};
+                        ::poll(&pfd, 1, 200);
+                        char drain[32];
+                        while (::read(sig_pipe[0], drain, sizeof(drain)) > 0) {}
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                }
+                if (g_shutdown_requested) {
+                    // Stop accepting new HTTP connections and wake SSE/non-SSE handlers by cancelling
+                    // all active & queued GenStreams cleanly outside signal context.
+                    srv.stop();
+                    runner.stop();
+                }
+            });
+
             rc = srv.run();
-            g_http_srv = nullptr;
+            watcher_exit.store(true, std::memory_order_release);
+            if (sig_pipe[1] >= 0) {
+                const char wake = 1;
+                ssize_t r = ::write(sig_pipe[1], &wake, 1);
+                (void)r;
+            }
+            if (sig_watcher.joinable()) sig_watcher.join();
         } catch (const std::exception& e) {
             fprintf(stderr, "[pico-qwen4-http] FATAL: %s\n", e.what());
             rc = 1;
         }
+        g_shutdown_pipe_w = -1;
+        if (sig_pipe[0] >= 0) ::close(sig_pipe[0]);
+        if (sig_pipe[1] >= 0) ::close(sig_pipe[1]);
         runner.stop();
         return rc;
     }

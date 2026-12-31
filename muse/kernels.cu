@@ -72,7 +72,7 @@ struct LtManager {
     void*            ws     = nullptr;
     void*            ws_alt = nullptr;
     size_t           ws_bytes     = 64ull << 20;
-    size_t           ws_alt_bytes = 32ull << 20;
+    size_t           ws_alt_bytes = 64ull << 20;
     size_t           l2_persist_bytes = 0;
     bool             tuning_phase = false;
     cublasLtMatmulDesc_t nvfp4_desc = nullptr;
@@ -7298,7 +7298,7 @@ void nvfp4_linear(const Nvfp4Mat& W, const __nv_bfloat16* X, __nv_bfloat16* Y,
     if ((size_t)W.N * W.K * 2 <= scratch_bytes) {
         auto* w_bf16 = static_cast<__nv_bfloat16*>(scratch);
         k_nvfp4_dequant_tile_v8<<<(W.N + 3) / 4, dq_blk, 0, st>>>(W.codes, W.scales, w_bf16, 0, W.N, W.K);
-        lt_bf16_gemm(w_bf16, X, Y, M_gemm, W.N, W.K, st, W.N, W.scale2);
+        lt_bf16_gemm(w_bf16, X, Y, M_gemm, W.N, W.K, st, W.N, W.scale2, use_alt_ws);
     } else {
         int max_tile_n = static_cast<int>(scratch_bytes / std::max<size_t>((size_t)W.K * 2, 1));
         max_tile_n = std::max(128, (max_tile_n / 128) * 128);
@@ -7306,7 +7306,7 @@ void nvfp4_linear(const Nvfp4Mat& W, const __nv_bfloat16* X, __nv_bfloat16* Y,
         for (int n0 = 0; n0 < W.N; n0 += max_tile_n) {
             int tn = std::min(max_tile_n, W.N - n0);
             k_nvfp4_dequant_tile_v8<<<(tn + 3) / 4, dq_blk, 0, st>>>(W.codes, W.scales, w_bf16, n0, tn, W.K);
-            lt_bf16_gemm(w_bf16, X, Y + n0, M_gemm, tn, W.K, st, W.N, W.scale2);
+            lt_bf16_gemm(w_bf16, X, Y + n0, M_gemm, tn, W.K, st, W.N, W.scale2, use_alt_ws);
         }
     }
 }

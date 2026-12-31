@@ -206,6 +206,8 @@ public:
     // ---- API Request Monitor (/api/monitor) ----
     std::string monitor_begin(const std::string& path, const std::string& model,
                               const ojson& req_body, bool stream);
+    std::string monitor_begin(const std::string& path, const std::string& model,
+                              const nlohmann::json& req_body, bool stream);
     void monitor_append_delta(const std::string& id,
                               std::string_view content,
                               std::string_view reasoning);
@@ -384,6 +386,7 @@ private:
     mutable std::mutex mon_mu_;
     std::deque<MonitorRecord> mon_records_;
 
+    std::mutex sampler_lifecycle_mu_;
     std::atomic<bool> sampler_stop_{false};
     std::thread sampler_thread_;
 };

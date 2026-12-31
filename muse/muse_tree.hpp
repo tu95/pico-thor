@@ -151,6 +151,7 @@ public:
     static constexpr int kMinFreqMatch2  = 3; // Splash-SAM: allow 2-token suffix when count >= 3 & P >= 0.75
     static constexpr int kMaxMatch       = 64;
     static constexpr int kMaxTokens      = 32768;
+    static constexpr int kCompactTarget  = kMaxTokens - 4096; // 4K hysteresis avoids per-step SAM rebuilds past 32K
     static constexpr int kHeadKeep       = 8192; // Preserve system prompt + tool JSON schemas across 262K sessions!
     static constexpr int32_t kBreakSentinel = -2;
 
@@ -197,8 +198,9 @@ public:
             }
             return;
         }
-        // Long prompt (> 32K): keep first kHeadKeep (system + tool defs) + sentinel + latest tail!
-        const int tail_n = kMaxTokens - kHeadKeep - 1;
+        // Long prompt (> 32K): keep first kHeadKeep (system + tool defs) + sentinel + latest tail
+        // with 4K hysteresis headroom (kCompactTarget) so subsequent appends do not rebuild every step!
+        const int tail_n = kCompactTarget - kHeadKeep - 1;
         tokens_.reserve(kMaxTokens + 256);
         states_.reserve((size_t)kMaxTokens * 2 + 512);
         for (int i = 0; i < kHeadKeep; ++i) {
@@ -217,19 +219,20 @@ public:
         if (!toks || n <= 0) return;
         if ((int)tokens_.size() + n > kMaxTokens) {
             std::vector<int32_t> combined;
-            combined.reserve(kMaxTokens);
-            if ((int)tokens_.size() >= kHeadKeep && n < kMaxTokens - kHeadKeep - 1) {
+            const int target = kCompactTarget;
+            combined.reserve(target);
+            if ((int)tokens_.size() >= kHeadKeep && n < target - kHeadKeep - 1) {
                 combined.insert(combined.end(), tokens_.begin(), tokens_.begin() + kHeadKeep);
                 combined.push_back(kBreakSentinel);
-                const int tail_cap = kMaxTokens - kHeadKeep - 1;
+                const int tail_cap = target - kHeadKeep - 1;
                 const int take_old = std::max(0, std::min((int)tokens_.size() - kHeadKeep, tail_cap - n));
                 if (take_old > 0) {
                     combined.insert(combined.end(), tokens_.end() - take_old, tokens_.end());
                 }
                 combined.insert(combined.end(), toks, toks + n);
             } else {
-                const int take_new = std::min(n, kMaxTokens);
-                const int take_old = std::min((int)tokens_.size(), kMaxTokens - take_new);
+                const int take_new = std::min(n, target);
+                const int take_old = std::min((int)tokens_.size(), target - take_new);
                 if (take_old > 0) {
                     combined.insert(combined.end(), tokens_.end() - take_old, tokens_.end());
                 }
@@ -409,7 +412,8 @@ private:
                 c.len = states_[st].len + 1;
                 if (c.ov_idx >= 0) {
                     const int32_t new_ov = (int32_t)overflow_edges_.size();
-                    overflow_edges_.push_back(overflow_edges_[c.ov_idx]);
+                    auto ov_copy = overflow_edges_[c.ov_idx];
+                    overflow_edges_.push_back(std::move(ov_copy));
                     c.ov_idx = new_ov;
                 }
                 states_.push_back(c);
@@ -797,7 +801,10 @@ inline void fuse_suffix_into_muse_tree(const MuseTreePlan& df_in,
 
         if (best_df_i < 0 && chain_parent_out < 0 && best_g < 0) break;
 
-        if (chain_parent_out >= 0 && chain_p >= best_df_p && chain_p >= best_gp) {
+        const bool allow_graft = (best_g >= 0) && (out.n_nodes >= 12 || (best_df_i < 0 && chain_parent_out < 0));
+        const float eff_gp = allow_graft ? best_gp : -1.0f;
+
+        if (chain_parent_out >= 0 && chain_p >= best_df_p && chain_p >= eff_gp) {
             const int32_t tok = chain[next_chain_d];
             const int idx = out.n_nodes++;
             out.tok[idx]       = tok;
@@ -817,7 +824,7 @@ inline void fuse_suffix_into_muse_tree(const MuseTreePlan& df_in,
                 }
             }
             ++next_chain_d;
-        } else if (best_g >= 0 && out.n_nodes >= 12 && best_gp >= best_df_p) {
+        } else if (allow_graft && best_gp >= best_df_p) {
             const int gd = next_graft_d[best_g];
             const int32_t tok = grafts[best_g].chain[gd];
             const int idx = out.n_nodes++;
@@ -838,7 +845,7 @@ inline void fuse_suffix_into_muse_tree(const MuseTreePlan& df_in,
                 }
             }
             ++next_graft_d[best_g];
-        } else {
+        } else if (best_df_i >= 0) {
             const int op = df_to_out[df_in.parent[best_df_i]];
             const int existing = find_child(op, df_in.tok[best_df_i]);
             if (existing >= 0) {
@@ -855,6 +862,8 @@ inline void fuse_suffix_into_muse_tree(const MuseTreePlan& df_in,
                 out.src[idx]       = 1;
                 df_to_out[best_df_i] = static_cast<int8_t>(idx);
             }
+        } else {
+            break;
         }
     }
 }

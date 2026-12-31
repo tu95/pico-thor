@@ -4,6 +4,7 @@
 #include "vision.cuh"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -25,8 +26,20 @@ namespace muse {
 // ============================================================================
 class MuseDiskKvCache {
 public:
-    static constexpr uint32_t kMagic   = 0x4D554B56u; // "MUKV"
-    static constexpr uint32_t kVersion = 1u;
+    static constexpr uint32_t kMagic      = 0x4D554B56u; // "MUKV"
+    static constexpr uint32_t kVersion    = 1u;
+    static constexpr size_t   kIoBufBytes = 16ull << 20; // Reusable 16 MiB chunked IO buffer
+
+    struct FileHeader {
+        uint32_t magic;
+        uint32_t version;
+        uint32_t seq_len;
+        uint32_t flags;        // bit 0: has_dflash
+        uint64_t vision_hash;
+        float    ablate_alpha;
+        uint32_t reserved;
+        uint64_t payload_bytes;
+    };
 
     struct Entry {
         uint64_t id             = 0;
@@ -117,7 +130,8 @@ public:
         const size_t full_layer_row_bytes = (size_t)len * kKVHeads * kHeadDim * 2;
         const size_t swa_bytes            = (size_t)kSwaLayers * kSwaRingCap * kKVHeads * kHeadDim * 2;
         const size_t df_bytes             = has_dflash ? ((size_t)kDfLayers * kDfRingCap * kDfKVHeads * kDfHeadDim * 2) : 0;
-        const size_t need_bytes           = 2ull * kFullLayers * full_layer_row_bytes + 2ull * swa_bytes + 2ull * df_bytes;
+        const size_t payload_bytes        = 2ull * kFullLayers * full_layer_row_bytes + 2ull * swa_bytes + 2ull * df_bytes;
+        const size_t need_bytes           = sizeof(FileHeader) + payload_bytes;
         if (need_bytes > max_bytes_) return false;
 
         // Evict LRU entries until enough room
@@ -132,19 +146,21 @@ public:
 
         uint64_t id = ++next_id_;
         std::string path = dir_ + "/muse_kv_" + std::to_string(id) + ".bin";
-        int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd < 0) return false;
 
         auto t0 = std::chrono::steady_clock::now();
-        // Stage chunk-by-chunk (max 64 MiB host buffer) to keep host RAM tiny
-        const size_t chunk_cap = std::max(swa_bytes, std::min<size_t>(full_layer_row_bytes, 64ull << 20));
-        std::vector<uint8_t> h_buf(std::max<size_t>(chunk_cap, 4ull << 20));
+        ensure_io_buf();
 
         auto write_all = [&](const void* p, size_t n) -> bool {
             const uint8_t* ptr = static_cast<const uint8_t*>(p);
             while (n > 0) {
                 ssize_t w = ::write(fd, ptr, n);
-                if (w <= 0) return false;
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (w == 0) return false;
                 ptr += w;
                 n -= (size_t)w;
             }
@@ -155,16 +171,26 @@ public:
             const uint8_t* dp = static_cast<const uint8_t*>(d_ptr);
             size_t off = 0;
             while (off < bytes) {
-                size_t n = std::min(h_buf.size(), bytes - off);
-                CUDA_CHECK(cudaMemcpyAsync(h_buf.data(), dp + off, n, cudaMemcpyDeviceToHost, stream));
+                size_t n = std::min(io_buf_.size(), bytes - off);
+                CUDA_CHECK(cudaMemcpyAsync(io_buf_.data(), dp + off, n, cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
-                if (!write_all(h_buf.data(), n)) return false;
+                if (!write_all(io_buf_.data(), n)) return false;
                 off += n;
             }
             return true;
         };
 
-        bool ok = true;
+        FileHeader hdr{};
+        hdr.magic         = kMagic;
+        hdr.version       = kVersion;
+        hdr.seq_len       = static_cast<uint32_t>(len);
+        hdr.flags         = has_dflash ? 1u : 0u;
+        hdr.vision_hash   = vision_hash;
+        hdr.ablate_alpha  = ablate_alpha;
+        hdr.reserved      = 0u;
+        hdr.payload_bytes = static_cast<uint64_t>(payload_bytes);
+
+        bool ok = write_all(&hdr, sizeof(hdr));
         const size_t full_layer_stride = (size_t)max_ctx * kKVHeads * kHeadDim;
         for (int l = 0; l < kFullLayers && ok; ++l) {
             ok = dump_gpu(d_full_k + (size_t)l * full_layer_stride, full_layer_row_bytes);
@@ -254,28 +280,45 @@ public:
         const size_t full_layer_row_bytes = (size_t)len * kKVHeads * kHeadDim * 2;
         const size_t swa_bytes            = (size_t)kSwaLayers * kSwaRingCap * kKVHeads * kHeadDim * 2;
         const size_t df_bytes             = e.has_dflash ? ((size_t)kDfLayers * kDfRingCap * kDfKVHeads * kDfHeadDim * 2) : 0;
+        const size_t expected_payload     = 2ull * kFullLayers * full_layer_row_bytes + 2ull * swa_bytes + 2ull * df_bytes;
 
-        const size_t chunk_cap = std::max(swa_bytes, std::min<size_t>(full_layer_row_bytes, 64ull << 20));
-        std::vector<uint8_t> h_buf(std::max<size_t>(chunk_cap, 4ull << 20));
+        ensure_io_buf();
 
         auto read_all = [&](void* p, size_t n) -> bool {
             uint8_t* ptr = static_cast<uint8_t*>(p);
             while (n > 0) {
                 ssize_t r = ::read(fd, ptr, n);
-                if (r <= 0) return false;
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (r == 0) return false;
                 ptr += r;
                 n -= (size_t)r;
             }
             return true;
         };
 
+        FileHeader hdr{};
+        if (!read_all(&hdr, sizeof(hdr)) ||
+            hdr.magic != kMagic ||
+            hdr.version != kVersion ||
+            hdr.seq_len != static_cast<uint32_t>(len) ||
+            ((hdr.flags & 1u) != 0) != e.has_dflash ||
+            hdr.vision_hash != e.vision_hash ||
+            std::fabs(hdr.ablate_alpha - e.ablate_alpha) > 1e-6f ||
+            hdr.payload_bytes != static_cast<uint64_t>(expected_payload)) {
+            ::close(fd);
+            return false;
+        }
+
         auto load_gpu = [&](void* d_ptr, size_t bytes) -> bool {
             uint8_t* dp = static_cast<uint8_t*>(d_ptr);
             size_t off = 0;
             while (off < bytes) {
-                size_t n = std::min(h_buf.size(), bytes - off);
-                if (!read_all(h_buf.data(), n)) return false;
-                CUDA_CHECK(cudaMemcpyAsync(dp + off, h_buf.data(), n, cudaMemcpyHostToDevice, stream));
+                size_t n = std::min(io_buf_.size(), bytes - off);
+                if (!read_all(io_buf_.data(), n)) return false;
+                CUDA_CHECK(cudaMemcpyAsync(dp + off, io_buf_.data(), n, cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 off += n;
             }
@@ -309,13 +352,18 @@ public:
     }
 
 private:
+    void ensure_io_buf() {
+        if (io_buf_.size() < kIoBufBytes) io_buf_.resize(kIoBufBytes);
+    }
+
     bool        enabled_     = false;
     std::string dir_;
     size_t      max_bytes_   = 0;
     size_t      total_bytes_ = 0;
     int         min_tokens_  = 1024;
     uint64_t    next_id_     = 0;
-    std::vector<Entry> entries_;
+    std::vector<Entry>   entries_;
+    std::vector<uint8_t> io_buf_;
 };
 
 } // namespace muse

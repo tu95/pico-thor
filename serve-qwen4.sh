@@ -76,6 +76,13 @@ if [[ -n "$KV_RAM_CACHE_GB" && "$KV_RAM_CACHE_GB" != "0" && "$KV_RAM_CACHE_GB" !
     OPT_ARGS+=(--kv-ram-cache-gb "$KV_RAM_CACHE_GB")
 fi
 
+# Bound glibc malloc arenas/thresholds & prevent OpenMP spin/pool bloat on multi-core Thor
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-131072}"
+export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
+export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
+export GOMP_SPINCOUNT="${GOMP_SPINCOUNT:-0}"
+
 # Single native C++20 binary: CUDA engine + HTTP/SSE API server + built-in Web UI (zero Python)
 exec "$ROOT_DIR/build/pico-qwen4" \
     --model "$MODEL_DIR" \

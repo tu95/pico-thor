@@ -169,7 +169,11 @@ KvL2Match KvL2Cache::find_best_match(const std::vector<int32_t>& prompt_ids,
         if (e.pos <= min_pos || e.pos >= L) continue;
         if (e.pos < best.pos) continue;
         if (e.pos == best.pos && e.lru_seq <= best_lru) continue;
-        if (use_df2 && !e.has_df_ring && (L - e.pos) < kDfWindow) continue;
+        if (use_df2) {
+            const bool fresh_df = ((L - e.pos) >= kDfWindow);
+            const bool saved_df = (e.has_df_ring && e.df_valid_from <= std::max(0, L - kDfWindow));
+            if (!fresh_df && !saved_df) continue;
+        }
 
         // Fast prefix hash check before full exact token comparison
         const uint64_t want_pfx = (e.pos >= 4096) ? pfx_h4k : hash_tokens_64(prompt_ids.data(), e.pos);
@@ -183,6 +187,7 @@ KvL2Match KvL2Cache::find_best_match(const std::vector<int32_t>& prompt_ids,
         best.has_df_ring   = e.has_df_ring;
         best.df_valid_from = e.df_valid_from;
         best.entry_idx     = i;
+        best.prompt_tokens = prompt_ids.data();
         best_lru           = e.lru_seq;
     }
     return best;
@@ -205,7 +210,10 @@ bool KvL2Cache::save_evicted(const SlotState& slot,
                               ck.df_k_ring.ptr != nullptr && ck.df_v_ring.ptr != nullptr;
 
     // Deduplicate: if exact same (full_hash64, pos, tokens) already cached (with equal or better df_ring), refresh LRU!
-    for (auto& e : entries_) {
+    // Never delete an existing or pinned entry until capacity/evictability is verified below.
+    int replace_idx = -1;
+    for (int i = 0; i < (int)entries_.size(); ++i) {
+        Entry& e = entries_[i];
         if (e.full_hash64 == full_h && e.pos == pos &&
             (int)e.tokens.size() == pos &&
             std::memcmp(e.tokens.data(), slot.cached_tokens.data(), (size_t)pos * sizeof(int32_t)) == 0) {
@@ -213,10 +221,11 @@ bool KvL2Cache::save_evicted(const SlotState& slot,
                 e.lru_seq = ++lru_clock_;
                 return true;
             }
-            // Existing entry lacked df_ring while new checkpoint has it -> replace it below
-            for (int blk : e.blocks) free_blocks_.push_back(blk);
-            e = std::move(entries_.back());
-            entries_.pop_back();
+            if (pin_hash != 0 && e.full_hash64 == pin_hash) {
+                e.lru_seq = ++lru_clock_;
+                return false;
+            }
+            replace_idx = i;
             break;
         }
     }
@@ -229,13 +238,19 @@ bool KvL2Cache::save_evicted(const SlotState& slot,
         return false;
     }
 
-    // Check if evicting all non-pinned entries can satisfy need_blocks before mutating pool
+    // Check if evicting all non-pinned entries (including replace_idx) can satisfy need_blocks before mutating pool
     int avail_if_evict = (int)free_blocks_.size();
     for (const auto& e : entries_) {
         if (pin_hash != 0 && e.full_hash64 == pin_hash) continue;
         avail_if_evict += (int)e.blocks.size();
     }
     if (avail_if_evict < need_blocks) return false;
+
+    if (replace_idx >= 0) {
+        for (int blk : entries_[replace_idx].blocks) free_blocks_.push_back(blk);
+        entries_[replace_idx] = std::move(entries_.back());
+        entries_.pop_back();
+    }
 
     while ((int)free_blocks_.size() < need_blocks) {
         int victim = -1;
@@ -308,13 +323,20 @@ bool KvL2Cache::restore_match(const KvL2Match& match,
     out_df_valid_from = 0;
     if (!enabled() || !match.found) return false;
 
+    auto entry_matches = [&](const Entry& e) -> bool {
+        if (e.full_hash64 != match.full_hash64 || e.pos != match.pos) return false;
+        if ((int)e.tokens.size() != match.pos) return false;
+        if (match.prompt_tokens != nullptr) {
+            return std::memcmp(e.tokens.data(), match.prompt_tokens, (size_t)match.pos * sizeof(int32_t)) == 0;
+        }
+        return true;
+    };
+
     int idx = match.entry_idx;
-    if (idx < 0 || idx >= (int)entries_.size() ||
-        entries_[idx].full_hash64 != match.full_hash64 ||
-        entries_[idx].pos != match.pos) {
+    if (idx < 0 || idx >= (int)entries_.size() || !entry_matches(entries_[idx])) {
         idx = -1;
         for (int i = 0; i < (int)entries_.size(); ++i) {
-            if (entries_[i].full_hash64 == match.full_hash64 && entries_[i].pos == match.pos) {
+            if (entry_matches(entries_[i])) {
                 idx = i;
                 break;
             }

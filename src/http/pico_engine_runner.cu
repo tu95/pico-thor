@@ -86,6 +86,7 @@ PicoEngineRunner::~PicoEngineRunner() {
 }
 
 void PicoEngineRunner::start() {
+    std::lock_guard<std::mutex> lk(lifecycle_mu_);
     if (worker_.joinable()) return;
     stop_.store(false, std::memory_order_release);
     alive_.store(true, std::memory_order_release);
@@ -93,8 +94,12 @@ void PicoEngineRunner::start() {
 }
 
 void PicoEngineRunner::stop() {
-    stop_.store(true, std::memory_order_release);
-    alive_.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(lifecycle_mu_);
+    {
+        std::lock_guard<std::mutex> qlk(q_mu_);
+        stop_.store(true, std::memory_order_release);
+        alive_.store(false, std::memory_order_release);
+    }
     q_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
 }
@@ -136,19 +141,25 @@ void PicoEngineRunner::flush_cache() {
 }
 
 EngineTelemetry PicoEngineRunner::telemetry() const {
-    std::lock_guard<std::mutex> lk(tel_mu_);
-    EngineTelemetry out = cached_tel_;
-    // Refresh queue snapshot under q_mu_
-    std::lock_guard<std::mutex> qlk(q_mu_);
+    EngineTelemetry out;
+    {
+        std::lock_guard<std::mutex> lk(tel_mu_);
+        out = cached_tel_;
+    }
+    // Refresh queue snapshot under q_mu_ (never hold tel_mu_ and q_mu_ simultaneously!)
     out.queue.clear();
     auto now = std::chrono::steady_clock::now();
-    for (const auto& pj : queue_) {
-        QueuedSnapshot qs;
-        qs.api = pj.req.api;
-        qs.path = pj.req.path;
-        qs.prompt_tokens = static_cast<int32_t>(pj.req.prompt_ids.size());
-        qs.waited_s = std::chrono::duration<double>(now - pj.enqueued_at).count();
-        out.queue.push_back(std::move(qs));
+    {
+        std::lock_guard<std::mutex> qlk(q_mu_);
+        out.queue.reserve(queue_.size());
+        for (const auto& pj : queue_) {
+            QueuedSnapshot qs;
+            qs.api = pj.req.api;
+            qs.path = pj.req.path;
+            qs.prompt_tokens = static_cast<int32_t>(pj.req.prompt_ids.size());
+            qs.waited_s = std::chrono::duration<double>(now - pj.enqueued_at).count();
+            out.queue.push_back(std::move(qs));
+        }
     }
     return out;
 }
@@ -342,12 +353,16 @@ void PicoEngineRunner::worker_loop() {
             }
 
             // Handle /flush_cache safely once all running jobs finish
+            // (never hold q_mu_ and tel_mu_ simultaneously to prevent AB-BA deadlock with telemetry()).
             if (flush_requested_ && running.empty()) {
+                lk.unlock();
                 eng_.clear_all_prefix_caches();
                 {
                     std::lock_guard<std::mutex> tlk(tel_mu_);
                     for (auto& sl : last_slot_snap_) sl.ctx_used = 0;
+                    cached_tel_.slots = last_slot_snap_;
                 }
+                lk.lock();
                 flush_requested_ = false;
                 flush_done_gen_ += 1;
                 q_cv_.notify_all();
@@ -423,15 +438,16 @@ void PicoEngineRunner::worker_loop() {
                     pj.stream->finish(std::move(es));
                     continue;
                 }
+                // Populate lightweight metadata only before slot allocation so re-enqueueing on
+                // sid < 0 never loses patches_bf16!
                 vimgs.reserve(pj.req.images.size());
-                for (auto& pi : pj.req.images) {
+                for (const auto& pi : pj.req.images) {
                     pico::VisionImageInput vi;
                     vi.token_offset = pi.token_offset;
                     vi.grid_t = pi.grid_t;
                     vi.grid_h = pi.grid_h;
                     vi.grid_w = pi.grid_w;
                     vi.content_hash = pi.content_hash;
-                    vi.patches_bf16 = std::move(pi.patches_bf16);
                     vimgs.push_back(std::move(vi));
                 }
             }
@@ -443,6 +459,11 @@ void PicoEngineRunner::worker_loop() {
                     queue_.push_front(std::move(to_admit[ri - 1]));
                 }
                 break;
+            }
+
+            // Slot acquired: now move heavy BF16 image patches safely into vimgs.
+            for (size_t ii = 0; ii < vimgs.size(); ++ii) {
+                vimgs[ii].patches_bf16 = std::move(pj.req.images[ii].patches_bf16);
             }
 
             auto job = std::make_unique<RunningJob>();

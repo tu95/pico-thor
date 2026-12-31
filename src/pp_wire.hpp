@@ -9,6 +9,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -166,7 +167,8 @@ struct PinnedBuf {
         cap = n;
     }
     ~PinnedBuf() {
-        if (ptr) cudaFreeHost(ptr);
+        int dev = 0;
+        if (ptr && cudaGetDevice(&dev) == cudaSuccess) cudaFreeHost(ptr);
     }
 };
 
@@ -378,7 +380,8 @@ k_gpu_hc4_unpack(const uint8_t* __restrict__ src,
     for (int w = 0; w < 4; ++w) {
         if (w < wid) w_pref += warp_tot[w];
     }
-    const uint8_t* esc_p = esc_cta + w_pref + (scan - n_esc);
+    const uint8_t* esc_p   = esc_cta + w_pref + (scan - n_esc);
+    const uint8_t* esc_end = esc_cta + meta.y;
 
     uint8_t e0[16];
     {
@@ -392,7 +395,7 @@ k_gpu_hc4_unpack(const uint8_t* __restrict__ src,
             uint8_t v4 = static_cast<uint8_t>((nb >> (k * 4)) & 0xFu);
             uint8_t ex;
             if (v4 == 0x8u) {
-                ex = *esc_p++;
+                ex = (esc_p < esc_end) ? *esc_p++ : 0u;
             } else {
                 int8_t d8 = static_cast<int8_t>(static_cast<int8_t>(v4 << 4) >> 4);
                 ex = static_cast<uint8_t>(123 + static_cast<int>(d8));
@@ -422,7 +425,7 @@ k_gpu_hc4_unpack(const uint8_t* __restrict__ src,
             uint8_t v4 = static_cast<uint8_t>((nb >> (k * 4)) & 0xFu);
             uint8_t ex;
             if (v4 == 0x8u) {
-                ex = *esc_p++;
+                ex = (esc_p < esc_end) ? *esc_p++ : 0u;
             } else {
                 int8_t d8 = static_cast<int8_t>(static_cast<int8_t>(v4 << 4) >> 4);
                 ex = static_cast<uint8_t>(static_cast<int>(e0[k]) + static_cast<int>(d8));
@@ -436,6 +439,34 @@ k_gpu_hc4_unpack(const uint8_t* __restrict__ src,
         uint4* dp = reinterpret_cast<uint4*>(out_row + soff);
         dp[0] = o0;
         dp[1] = o1;
+    }
+}
+
+inline void validate_gpu_hc4_packet(const uint8_t* src, size_t src_bytes, int expected_T) {
+    if (expected_T <= 0) {
+        throw std::runtime_error("PP GPU wire invalid token count");
+    }
+    const size_t min_base = gpu_hc4_esc_off(expected_T);
+    if (src_bytes < min_base) {
+        throw std::runtime_error("PP GPU wire truncated packet");
+    }
+    uint32_t magic = 0, rT = 0, tot_esc = 0;
+    std::memcpy(&magic,   src + 0, 4);
+    std::memcpy(&rT,      src + 4, 4);
+    std::memcpy(&tot_esc, src + 8, 4);
+    const size_t max_esc = static_cast<size_t>(expected_T) * 8192ull;
+    if (magic != kGpuWireMagic || rT != static_cast<uint32_t>(expected_T) ||
+        static_cast<size_t>(tot_esc) > max_esc ||
+        gpu_hc4_total_bytes(expected_T, tot_esc) > src_bytes) {
+        throw std::runtime_error("PP GPU wire invalid header/length");
+    }
+    const uint2* meta_arr = reinterpret_cast<const uint2*>(src + 16);
+    for (int t = 0; t < expected_T; ++t) {
+        uint2 m;
+        std::memcpy(&m, meta_arr + t, sizeof(uint2));
+        if (m.y > 8192u || m.x > tot_esc || m.y > tot_esc - m.x) {
+            throw std::runtime_error("PP GPU wire corrupt escape span");
+        }
     }
 }
 
@@ -587,14 +618,23 @@ inline void build_canonical_dec(const uint8_t len[256], CanonicalHuffDec& dec) {
     int bl_count[16]{};
     uint8_t max_l = 0;
     for (int i = 0; i < 256; ++i) {
+        if (len[i] > 15) {
+            throw std::runtime_error("PP wire invalid huffman code length");
+        }
         if (len[i] > 0) { ++bl_count[len[i]]; if (len[i] > max_l) max_l = len[i]; }
+    }
+    if (max_l == 0) {
+        throw std::runtime_error("PP wire empty huffman table");
     }
     dec.max_len = max_l;
     uint32_t next_code[16]{};
     uint32_t c = 0;
     uint16_t idx = 0;
     for (int bits = 1; bits <= 15; ++bits) {
-        c = (c + bl_count[bits - 1]) << 1;
+        c = (c + static_cast<uint32_t>(bl_count[bits - 1])) << 1;
+        if (c + static_cast<uint32_t>(bl_count[bits]) > (1u << bits)) {
+            throw std::runtime_error("PP wire oversubscribed huffman table");
+        }
         next_code[bits] = c;
         dec.first_code[bits] = c;
         dec.first_idx[bits] = idx;
@@ -603,11 +643,16 @@ inline void build_canonical_dec(const uint8_t len[256], CanonicalHuffDec& dec) {
     uint16_t run_idx[16];
     std::memcpy(run_idx, dec.first_idx, sizeof(run_idx));
     std::memset(dec.fast_sym_len, 0, sizeof(dec.fast_sym_len));
+    std::memset(dec.slow_syms, 0, sizeof(dec.slow_syms));
     for (int s = 0; s < 256; ++s) {
         uint8_t l = len[s];
         if (l == 0) continue;
         uint32_t code = next_code[l]++;
-        dec.slow_syms[run_idx[l]++] = static_cast<uint8_t>(s);
+        uint16_t ridx = run_idx[l]++;
+        if (ridx >= 256) {
+            throw std::runtime_error("PP wire huffman table overflow");
+        }
+        dec.slow_syms[ridx] = static_cast<uint8_t>(s);
         if (l <= CanonicalHuffDec::kFastBits) {
             int pad = CanonicalHuffDec::kFastBits - l;
             uint32_t base = code << pad;
@@ -766,25 +811,37 @@ inline size_t bf16_hc4_compress(const uint16_t* src,
     return hdr_bytes + n_elems + cur_off;
 }
 
-inline void bf16_hc4_decompress(const uint8_t* src, uint16_t* dst) {
+inline void bf16_hc4_decompress(const uint8_t* src, size_t src_bytes, uint16_t* dst, int expected_T) {
+    if (expected_T <= 0 || src_bytes < 12) {
+        throw std::runtime_error("PP wire truncated header");
+    }
     uint32_t magic = 0, uT = 0, uB = 0;
     std::memcpy(&magic, src + 0, 4);
     std::memcpy(&uT,    src + 4, 4);
     std::memcpy(&uB,    src + 8, 4);
-    if (magic != kWireMagic || uT == 0 || uB == 0 || uB > 16) {
+    if (magic != kWireMagic || uT != static_cast<uint32_t>(expected_T) || uB == 0 || uB > 16) {
         throw std::runtime_error("PP wire corrupt header");
     }
     const int T = static_cast<int>(uT);
     const int n_blocks = static_cast<int>(uB);
     const size_t n_elems = static_cast<size_t>(T) * 8192ull;
     const size_t hdr_bytes = (4 + 4 + 4 + 256 + static_cast<size_t>(n_blocks) * 4 + 15) & ~size_t(15);
+    if (hdr_bytes > src_bytes || n_elems > src_bytes - hdr_bytes) {
+        throw std::runtime_error("PP wire truncated payload");
+    }
+    const size_t bit_avail = src_bytes - hdr_bytes - n_elems;
 
     uint8_t hlen[256];
     std::memcpy(hlen, src + 12, 256);
     uint32_t blk_sz[16]{};
     std::memcpy(blk_sz, src + 268, static_cast<size_t>(n_blocks) * 4);
     size_t blk_off[16]{};
-    for (int b = 1; b < n_blocks; ++b) blk_off[b] = blk_off[b - 1] + blk_sz[b - 1];
+    for (int b = 0; b < n_blocks; ++b) {
+        if (b > 0) blk_off[b] = blk_off[b - 1] + blk_sz[b - 1];
+        if (blk_sz[b] > bit_avail || blk_off[b] > bit_avail - blk_sz[b]) {
+            throw std::runtime_error("PP wire block bounds overflow");
+        }
+    }
 
     CanonicalHuffDec dec;
     build_canonical_dec(hlen, dec);
@@ -792,11 +849,13 @@ inline void bf16_hc4_decompress(const uint8_t* src, uint16_t* dst) {
     const uint8_t* lo_src  = src + hdr_bytes;
     const uint8_t* bit_src = lo_src + n_elems;
     const int n_th = std::max(1, std::min(std::max(1, wire_omp_threads()), n_blocks));
+    std::atomic<bool> corrupt{false};
 
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(n_th) schedule(static)
 #endif
     for (int b = 0; b < n_blocks; ++b) {
+        if (corrupt.load(std::memory_order_relaxed)) continue;
         const int t0 = (b * T) / n_blocks;
         const int t1 = ((b + 1) * T) / n_blocks;
         const uint8_t* p   = bit_src + blk_off[b];
@@ -806,6 +865,7 @@ inline void bf16_hc4_decompress(const uint8_t* src, uint16_t* dst) {
         alignas(16) uint8_t ex_row[8192];
 
         for (int t = t0; t < t1; ++t) {
+            bool row_bad = false;
             for (int i = 0; i < 8192; ++i) {
                 if (bitcnt < 32) {
                     if (p + 4 <= end) {
@@ -833,23 +893,34 @@ inline void bf16_hc4_decompress(const uint8_t* src, uint16_t* dst) {
                     bitcnt -= (sl >> 8);
                 } else {
                     int l = CanonicalHuffDec::kFastBits + 1;
+                    if (l > dec.max_len || bitcnt < l) { row_bad = true; break; }
                     uint32_t code = static_cast<uint32_t>((bitbuf >> (bitcnt - l)) & ((1u << l) - 1u));
                     while (l < dec.max_len && code >= dec.first_code[l + 1] >> 1) {
                         ++l;
+                        if (bitcnt < l) { row_bad = true; break; }
                         code = static_cast<uint32_t>((bitbuf >> (bitcnt - l)) & ((1u << l) - 1u));
                     }
+                    if (row_bad) break;
+                    bool found = false;
                     while (l <= dec.max_len) {
                         uint32_t fc = dec.first_code[l];
                         uint32_t cnt = (l < 15) ? (dec.first_idx[l + 1] - dec.first_idx[l])
                                                 : (256u - dec.first_idx[15]);
-                        if (code >= fc && code < fc + cnt) break;
+                        if (code >= fc && code < fc + cnt) { found = true; break; }
                         ++l;
+                        if (l > dec.max_len || bitcnt < l) break;
                         code = static_cast<uint32_t>((bitbuf >> (bitcnt - l)) & ((1u << l) - 1u));
                     }
-                    uint16_t idx = static_cast<uint16_t>(dec.first_idx[l] + (code - dec.first_code[l]));
-                    ex_row[i] = dec.slow_syms[idx];
+                    if (!found) { row_bad = true; break; }
+                    uint32_t idx32 = static_cast<uint32_t>(dec.first_idx[l]) + (code - dec.first_code[l]);
+                    if (idx32 >= 256u) { row_bad = true; break; }
+                    ex_row[i] = dec.slow_syms[idx32];
                     bitcnt -= l;
                 }
+            }
+            if (row_bad) {
+                corrupt.store(true, std::memory_order_relaxed);
+                break;
             }
 
             const uint8_t* lo_row = lo_src + static_cast<size_t>(t) * 8192;
@@ -886,6 +957,9 @@ inline void bf16_hc4_decompress(const uint8_t* src, uint16_t* dst) {
             }
 #endif
         }
+    }
+    if (corrupt.load(std::memory_order_relaxed)) {
+        throw std::runtime_error("PP wire corrupt huffman bitstream");
     }
 }
 
@@ -956,11 +1030,20 @@ inline bool socket_alive(int fd) {
 struct ZcTxRingState {
     bool     enabled = false;
     uint32_t next_seq = 0;
+    uint32_t ack_head = 0; // contiguous completion frontier: every seq < ack_head (mod 2^32) is confirmed done
     bool     has_completed = false;
     uint32_t completed_seq = 0;
+    std::unordered_set<uint32_t> ooo_done;
 
     static bool seq_le(uint32_t a, uint32_t b) {
         return static_cast<int32_t>(a - b) <= 0;
+    }
+    static bool seq_lt(uint32_t a, uint32_t b) {
+        return static_cast<int32_t>(a - b) < 0;
+    }
+
+    bool is_done(uint32_t target_seq) const {
+        return has_completed && seq_le(target_seq, completed_seq);
     }
 
     void reap(int fd) {
@@ -977,10 +1060,23 @@ struct ZcTxRingState {
                     (cm->cmsg_level == SOL_IPV6 && cm->cmsg_type == IPV6_RECVERR)) {
                     const auto* serr = reinterpret_cast<const sock_extended_err*>(CMSG_DATA(cm));
                     if (serr->ee_errno == 0 && serr->ee_origin == SO_EE_ORIGIN_ZEROCOPY) {
+                        uint32_t lo = serr->ee_info;
                         uint32_t hi = serr->ee_data;
-                        if (!has_completed || !seq_le(hi, completed_seq)) {
-                            completed_seq = hi;
+                        uint32_t span = hi - lo;
+                        if (span >= 65536u) continue;
+                        for (uint32_t k = 0; k <= span; ++k) {
+                            uint32_t s = lo + k;
+                            if (seq_le(ack_head, s) && seq_lt(s, next_seq)) {
+                                ooo_done.insert(s);
+                            }
+                        }
+                        while (seq_lt(ack_head, next_seq)) {
+                            auto it = ooo_done.find(ack_head);
+                            if (it == ooo_done.end()) break;
+                            ooo_done.erase(it);
+                            completed_seq = ack_head;
                             has_completed = true;
+                            ++ack_head;
                         }
                     }
                 }
@@ -992,11 +1088,14 @@ struct ZcTxRingState {
         if (!enabled || !slot_armed) return;
         reap(fd);
         int spins = 0;
-        while (!has_completed || !seq_le(target_seq, completed_seq)) {
+        while (!is_done(target_seq)) {
             pollfd pfd{fd, POLLERR, 0};
-            poll(&pfd, 1, 2);
+            int pr = poll(&pfd, 1, 2);
             reap(fd);
-            if (++spins > 5000) break;
+            if (is_done(target_seq)) return;
+            if ((pr > 0 && (pfd.revents & (POLLHUP | POLLNVAL))) || ++spins > 5000) {
+                throw std::runtime_error("PP MSG_ZEROCOPY completion timeout");
+            }
         }
     }
 

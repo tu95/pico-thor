@@ -31,6 +31,7 @@ __global__ void k_moe_router_topk8(const float* __restrict__ logits, // [T, 256]
 
     float v = logits[(size_t)t * kExperts + e];
     __shared__ float sm_red[8];
+    __shared__ float sm_sum[8];
 
     // 1) Exact softmax over 256 experts in FP32
     float mx = warp_reduce_max(v);
@@ -44,15 +45,15 @@ __global__ void k_moe_router_topk8(const float* __restrict__ logits, // [T, 256]
     __syncthreads();
     float p = __expf(v - sm_red[0]);
     float sm = warp_reduce_sum(p);
-    if (lane == 0) sm_red[wid] = sm;
+    if (lane == 0) sm_sum[wid] = sm;
     __syncthreads();
     if (wid == 0) {
-        float s = (lane < 8) ? sm_red[lane] : 0.0f;
+        float s = (lane < 8) ? sm_sum[lane] : 0.0f;
         s = warp_reduce_sum(s);
-        if (lane == 0) sm_red[0] = s;
+        if (lane == 0) sm_sum[0] = s;
     }
     __syncthreads();
-    p /= sm_red[0];
+    p /= sm_sum[0];
 
     // 2) Select exact top-8 by iterative block-max (8 rounds, zero sort overhead)
     __shared__ float sm_v[8];
@@ -1124,6 +1125,7 @@ __device__ __forceinline__ void moe_topk8_inline(const float* logits,
         local_mx = fmaxf(local_mx, v[i]);
     }
     __shared__ float sm_red[WPB];
+    __shared__ float sm_sum[WPB];
     float mx = warp_reduce_max(local_mx);
     if (lane == 0) sm_red[wid] = mx;
     __syncthreads();
@@ -1143,15 +1145,15 @@ __device__ __forceinline__ void moe_topk8_inline(const float* logits,
         local_sm += p[i];
     }
     float sm = warp_reduce_sum(local_sm);
-    if (lane == 0) sm_red[wid] = sm;
+    if (lane == 0) sm_sum[wid] = sm;
     __syncthreads();
     if (wid == 0) {
-        float s = (lane < WPB) ? sm_red[lane] : 0.0f;
+        float s = (lane < WPB) ? sm_sum[lane] : 0.0f;
         s = warp_reduce_sum(s);
-        if (lane == 0) sm_red[0] = s;
+        if (lane == 0) sm_sum[0] = s;
     }
     __syncthreads();
-    const float inv_s = 1.0f / sm_red[0];
+    const float inv_s = 1.0f / sm_sum[0];
 #pragma unroll
     for (int i = 0; i < EPT; ++i) p[i] *= inv_s;
 

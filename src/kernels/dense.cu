@@ -124,7 +124,8 @@ struct LtManager {
     LtPlan& get_bf16_plan(int M, int N, int K,
                           bool allow_autotune = true,
                           void* ext_tune_buf = nullptr,
-                          size_t ext_tune_bytes = 0) {
+                          size_t ext_tune_bytes = 0,
+                          cudaStream_t tune_stream = nullptr) {
         ensure_init();
         uint64_t key = plan_key(M, N, K);
         auto it = bf16_plans.find(key);
@@ -196,6 +197,12 @@ struct LtManager {
                 tbuf = static_cast<uint8_t*>(own_buf);
             }
             if (tbuf) {
+                cudaStream_t own_st = nullptr;
+                cudaStream_t st = tune_stream;
+                if (!st) {
+                    CUDA_CHECK(cudaStreamCreateWithFlags(&own_st, cudaStreamNonBlocking));
+                    st = own_st;
+                }
                 const __nv_bfloat16* dA = reinterpret_cast<const __nv_bfloat16*>(tbuf);
                 const __nv_bfloat16* dB = reinterpret_cast<const __nv_bfloat16*>(tbuf + szA);
                 __nv_bfloat16*       dD = reinterpret_cast<__nv_bfloat16*>(tbuf + szA + szB);
@@ -207,16 +214,16 @@ struct LtManager {
                 for (int i = 0; i < ret; ++i) {
                     if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
                     if (cublasLtMatmul(ctx.handle, p.desc, &alpha, dA, p.A, dB, p.B, &beta,
-                                       dD, p.C, dD, p.C, &res[i].algo, ctx.workspace, ctx.workspace_bytes, 0) != CUBLAS_STATUS_SUCCESS) {
+                                       dD, p.C, dD, p.C, &res[i].algo, ctx.workspace, ctx.workspace_bytes, st) != CUBLAS_STATUS_SUCCESS) {
                         continue;
                     }
-                    CUDA_CHECK(cudaStreamSynchronize(0));
+                    CUDA_CHECK(cudaStreamSynchronize(st));
                     float ms[5];
                     for (int it = 0; it < 5; ++it) {
-                        CUDA_CHECK(cudaEventRecord(e0, 0));
+                        CUDA_CHECK(cudaEventRecord(e0, st));
                         CUBLAS_CHECK(cublasLtMatmul(ctx.handle, p.desc, &alpha, dA, p.A, dB, p.B, &beta,
-                                                    dD, p.C, dD, p.C, &res[i].algo, ctx.workspace, ctx.workspace_bytes, 0));
-                        CUDA_CHECK(cudaEventRecord(e1, 0));
+                                                    dD, p.C, dD, p.C, &res[i].algo, ctx.workspace, ctx.workspace_bytes, st));
+                        CUDA_CHECK(cudaEventRecord(e1, st));
                         CUDA_CHECK(cudaEventSynchronize(e1));
                         CUDA_CHECK(cudaEventElapsedTime(&ms[it], e0, e1));
                     }
@@ -228,6 +235,10 @@ struct LtManager {
                 }
                 CUDA_CHECK(cudaEventDestroy(e0));
                 CUDA_CHECK(cudaEventDestroy(e1));
+                if (own_st) {
+                    CUDA_CHECK(cudaStreamSynchronize(own_st));
+                    CUDA_CHECK(cudaStreamDestroy(own_st));
+                }
                 if (own_buf) cudaFree(own_buf);
             }
         }
@@ -237,7 +248,8 @@ struct LtManager {
     LtPlan& get_fp8_plan(int M_pad, int N, int K,
                          bool allow_autotune = true,
                          void* ext_tune_buf = nullptr,
-                         size_t ext_tune_bytes = 0) {
+                         size_t ext_tune_bytes = 0,
+                         cudaStream_t tune_stream = nullptr) {
         ensure_init();
         uint64_t key = plan_key(M_pad, N, K);
         auto it = fp8_plans.find(key);
@@ -315,6 +327,12 @@ struct LtManager {
                 tbuf = static_cast<uint8_t*>(own_buf);
             }
             if (tbuf) {
+                cudaStream_t own_st = nullptr;
+                cudaStream_t st = tune_stream;
+                if (!st) {
+                    CUDA_CHECK(cudaStreamCreateWithFlags(&own_st, cudaStreamNonBlocking));
+                    st = own_st;
+                }
                 const uint8_t* dA = tbuf;
                 const uint8_t* dB = tbuf + szA;
                 __nv_bfloat16* dD = reinterpret_cast<__nv_bfloat16*>(tbuf + szA + szB);
@@ -326,16 +344,16 @@ struct LtManager {
                 for (int i = 0; i < ret; ++i) {
                     if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
                     if (cublasLtMatmul(ctx.handle, p.desc, &alpha, dA, p.A, dB, p.B, &beta,
-                                       dD, p.C, dD, p.C, &res[i].algo, ctx.workspace, ctx.workspace_bytes, 0) != CUBLAS_STATUS_SUCCESS) {
+                                       dD, p.C, dD, p.C, &res[i].algo, ctx.workspace, ctx.workspace_bytes, st) != CUBLAS_STATUS_SUCCESS) {
                         continue;
                     }
-                    CUDA_CHECK(cudaStreamSynchronize(0));
+                    CUDA_CHECK(cudaStreamSynchronize(st));
                     float ms[3];
                     for (int it = 0; it < 3; ++it) {
-                        CUDA_CHECK(cudaEventRecord(e0, 0));
+                        CUDA_CHECK(cudaEventRecord(e0, st));
                         CUBLAS_CHECK(cublasLtMatmul(ctx.handle, p.desc, &alpha, dA, p.A, dB, p.B, &beta,
-                                                    dD, p.C, dD, p.C, &res[i].algo, ctx.workspace, ctx.workspace_bytes, 0));
-                        CUDA_CHECK(cudaEventRecord(e1, 0));
+                                                    dD, p.C, dD, p.C, &res[i].algo, ctx.workspace, ctx.workspace_bytes, st));
+                        CUDA_CHECK(cudaEventRecord(e1, st));
                         CUDA_CHECK(cudaEventSynchronize(e1));
                         CUDA_CHECK(cudaEventElapsedTime(&ms[it], e0, e1));
                     }
@@ -347,6 +365,10 @@ struct LtManager {
                 }
                 CUDA_CHECK(cudaEventDestroy(e0));
                 CUDA_CHECK(cudaEventDestroy(e1));
+                if (own_st) {
+                    CUDA_CHECK(cudaStreamSynchronize(own_st));
+                    CUDA_CHECK(cudaStreamDestroy(own_st));
+                }
                 if (own_buf) cudaFree(own_buf);
             }
         }
@@ -5488,17 +5510,19 @@ void lt_warmup_prefill_plans(void* ext_tune_buf, size_t ext_tune_bytes) {
     void* tune_buf = nullptr;
     size_t tune_bytes = 0;
     const size_t min_tune_bytes = (req_max_chunk > 8192) ? (448ull << 20) : (192ull << 20);
+    cudaStream_t tune_st = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&tune_st, cudaStreamNonBlocking));
     if (ext_tune_buf && ext_tune_bytes >= min_tune_bytes) {
         tune_buf = ext_tune_buf;
         tune_bytes = ext_tune_bytes;
-        CUDA_CHECK(cudaMemset(tune_buf, 0x38, min_tune_bytes));
+        CUDA_CHECK(cudaMemsetAsync(tune_buf, 0x38, min_tune_bytes, tune_st));
     } else if (cudaMalloc(&own_tune_buf, min_tune_bytes) == cudaSuccess) {
-        CUDA_CHECK(cudaMemset(own_tune_buf, 0x38, min_tune_bytes));
+        CUDA_CHECK(cudaMemsetAsync(own_tune_buf, 0x38, min_tune_bytes, tune_st));
         tune_buf = own_tune_buf;
         tune_bytes = min_tune_bytes;
     }
     for (const auto& s : dense_shapes) {
-        m.get_fp8_plan(s[0], s[1], s[2], /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
+        m.get_fp8_plan(s[0], s[1], s[2], /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0, tune_st);
     }
     if (req_max_chunk > 8192) {
         const int extra_fp8[][3] = {
@@ -5512,7 +5536,7 @@ void lt_warmup_prefill_plans(void* ext_tune_buf, size_t ext_tune_bytes) {
             {req_max_chunk, 2048, 512},
         };
         for (const auto& s : extra_fp8) {
-            m.get_fp8_plan(s[0], s[1], s[2], /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
+            m.get_fp8_plan(s[0], s[1], s[2], /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0, tune_st);
         }
     }
     const int bf16_shapes[][3] = {
@@ -5538,14 +5562,16 @@ void lt_warmup_prefill_plans(void* ext_tune_buf, size_t ext_tune_bytes) {
         {8192, 1664, 2048},
     };
     for (const auto& s : bf16_shapes) {
-        m.get_bf16_plan(s[0], s[1], s[2], /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
+        m.get_bf16_plan(s[0], s[1], s[2], /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0, tune_st);
     }
     if (req_max_chunk > 8192) {
-        m.get_bf16_plan(req_max_chunk, 2 * kSharedFF, kHidden, /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
-        m.get_bf16_plan(req_max_chunk, 512,  2048, /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
-        m.get_bf16_plan(req_max_chunk, 640,  2048, /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
-        m.get_bf16_plan(req_max_chunk, 1664, 2048, /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0);
+        m.get_bf16_plan(req_max_chunk, 2 * kSharedFF, kHidden, /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0, tune_st);
+        m.get_bf16_plan(req_max_chunk, 512,  2048, /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0, tune_st);
+        m.get_bf16_plan(req_max_chunk, 640,  2048, /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0, tune_st);
+        m.get_bf16_plan(req_max_chunk, 1664, 2048, /*allow_autotune=*/true, tune_buf, tune_buf ? tune_bytes : 0, tune_st);
     }
+    CUDA_CHECK(cudaStreamSynchronize(tune_st));
+    CUDA_CHECK(cudaStreamDestroy(tune_st));
     if (own_tune_buf) cudaFree(own_tune_buf);
     // QSA sparse union (M_pad=512/256/128) QK^T & PV plans (N_kv_pad buckets 2048..24576 step 256)
     for (int mp : {512, 256, 128}) {

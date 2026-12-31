@@ -37,8 +37,19 @@ private:
     std::vector<uint8_t>     is_special_;
 
     // Direct whole-piece lookup for HF BPE ignore_merges=true (o200k / tiktoken exact!)
+    // Transparent hash/eq enables zero-allocation std::string_view lookups in C++20.
+    struct SvHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+        size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
+        size_t operator()(const char* s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+    struct SvEq {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+    };
     bool ignore_merges_ = false;
-    std::unordered_map<std::string, int32_t> piece_to_id_;
+    std::unordered_map<std::string, int32_t, SvHash, SvEq> piece_to_id_;
 
     // Merge map: key = ((uint64_t)id_a << 32) | (uint32_t)id_b -> (rank, merged_id)
     struct MergeVal { int32_t rank; int32_t merged_id; };

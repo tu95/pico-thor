@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 namespace muse {
 
@@ -23,6 +24,34 @@ inline float bf16_bits_to_f32(uint16_t b) {
     float f;
     std::memcpy(&f, &u, 4);
     return f;
+}
+
+// Bounded short-lived std::thread swizzle (avoids lingering libgomp TLS thread pools)
+void swizzle_nvfp4_scales(const uint8_t* h_scales, uint8_t* h_swiz, int N, int KB) {
+    auto worker = [&](int r0, int r1) {
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* sr = h_scales + (size_t)r * KB;
+            for (int kb = 0; kb < KB; ++kb) {
+                h_swiz[nvfp4_sf_idx(r, kb, KB)] = sr[kb];
+            }
+        }
+    };
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int n_threads = (N >= 1024 && hw > 1) ? std::min<int>(4, static_cast<int>(hw)) : 1;
+    if (n_threads <= 1) {
+        worker(0, N);
+        return;
+    }
+    std::vector<std::thread> ts;
+    ts.reserve(static_cast<size_t>(n_threads - 1));
+    const int chunk = (N + n_threads - 1) / n_threads;
+    for (int t = 1; t < n_threads; ++t) {
+        int r0 = t * chunk;
+        int r1 = std::min(N, r0 + chunk);
+        if (r0 < r1) ts.emplace_back(worker, r0, r1);
+    }
+    worker(0, std::min(N, chunk));
+    for (auto& th : ts) th.join();
 }
 
 } // namespace
@@ -185,13 +214,7 @@ bool MuseWeights::load_nvfp4(const pico::SafetensorsRepo& repo,
         const int N_pad128 = (out.N + 127) & ~127;
         const int KB_pad4  = (KB + 3) & ~3;
         std::vector<uint8_t> h_swiz((size_t)N_pad128 * KB_pad4, 0u);
-#pragma omp parallel for schedule(static)
-        for (int r = 0; r < out.N; ++r) {
-            const uint8_t* sr = h_scales.data() + (size_t)r * KB;
-            for (int kb = 0; kb < KB; ++kb) {
-                h_swiz[nvfp4_sf_idx(r, kb, KB)] = sr[kb];
-            }
-        }
+        swizzle_nvfp4_scales(h_scales.data(), h_swiz.data(), out.N, KB);
         out.scales_swiz = static_cast<uint8_t*>(alloc_gpu(h_swiz.size()));
         CUDA_CHECK(cudaMemcpy(out.scales_swiz, h_swiz.data(), h_swiz.size(), cudaMemcpyHostToDevice));
     }
@@ -340,13 +363,7 @@ bool MuseWeights::load_nvfp4_fused_n(const pico::SafetensorsRepo& repo,
         const int N_pad128 = (out.N + 127) & ~127;
         const int KB_pad4  = (KB + 3) & ~3;
         std::vector<uint8_t> h_swiz((size_t)N_pad128 * KB_pad4, 0u);
-#pragma omp parallel for schedule(static)
-        for (int r = 0; r < out.N; ++r) {
-            const uint8_t* sr = h_scales.data() + (size_t)r * KB;
-            for (int kb = 0; kb < KB; ++kb) {
-                h_swiz[nvfp4_sf_idx(r, kb, KB)] = sr[kb];
-            }
-        }
+        swizzle_nvfp4_scales(h_scales.data(), h_swiz.data(), out.N, KB);
         out.scales_swiz = static_cast<uint8_t*>(alloc_gpu(h_swiz.size()));
         CUDA_CHECK(cudaMemcpy(out.scales_swiz, h_swiz.data(), h_swiz.size(), cudaMemcpyHostToDevice));
     }

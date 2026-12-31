@@ -46,6 +46,7 @@ struct GenStats {
     int    slot_id           = 0;
     bool   l3_hit            = false;
     std::string finish_reason = "stop";
+    std::string error_msg;
 };
 
 struct MuseSlotSnapshot {
@@ -141,6 +142,7 @@ public:
         });
     }
     void reset_prefix_cache();
+    void cancel_all();
     void warmup();
     void profile_breakdown();
 
@@ -276,7 +278,7 @@ private:
         void mark_done(const std::string& reason) {
             stats.finish_reason = reason;
             stage = Stage::Done;
-            live_stage.store(3, std::memory_order_relaxed);
+            live_stage.store(3, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lk(mu);
                 done = true;
@@ -305,6 +307,7 @@ private:
     __nv_bfloat16* slot_df_v(int s)   { return df_v_.as<__nv_bfloat16>()   + (size_t)s * df_slot_elems_; }
 
     void run_exclusive(std::function<void()> fn);
+    void wait_all_df_async();
     void worker_loop();
     void reset_prefix_cache_locked();
     void invalidate_graphs();
@@ -402,6 +405,7 @@ private:
     GpuBuf mlp_mid_;         // [kMaxBatchLogits, kInter] BF16 (2.44 MiB)
     GpuBuf mlp_gu_tmp_;      // [2 * 2048, kInter] BF16 (163.6 MiB, also reused as Vision ws1)
     GpuBuf gemm_scratch_;    // 128 MiB (also reused for 262K L2 KV window & Vision ws2)
+    GpuBuf df_gemm_scratch_; // 8 MiB dedicated alt-stream scratch (prevents overlap_df M<=64 gemm_scratch_ race)
     GpuBuf split_o_, split_ml_; // 8 splits for T<=48
     GpuBuf d_logits_;        // [kMaxBatchLogits=64, kVocab] FP32
     GpuBuf d_samp_ids_, d_samp_vals_, d_samp_tmp_v_, d_samp_tmp_i_;

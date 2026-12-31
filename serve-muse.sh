@@ -37,7 +37,7 @@ else
     DFLASH2_DIR=""
 fi
 
-if [[ -n "${PICO_MUSE_SUBSPACE:-}" && "${PICO_MUSE_SUBSPACE}" != "off" ]]; then
+if [[ -n "${PICO_MUSE_SUBSPACE:-}" ]]; then
     SUBSPACE_PATH="$PICO_MUSE_SUBSPACE"
 elif [[ -f "$MODEL_DIR/abliteration_edit.safetensors" ]]; then
     SUBSPACE_PATH="$MODEL_DIR/abliteration_edit.safetensors"
@@ -79,6 +79,13 @@ fi
 if [[ -n "$CORS_ORIGIN" ]]; then
     OPT_ARGS+=(--cors-origin "$CORS_ORIGIN")
 fi
+
+# Bound glibc malloc arenas/thresholds & prevent OpenMP spin/pool bloat on multi-core Thor
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-131072}"
+export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
+export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
+export GOMP_SPINCOUNT="${GOMP_SPINCOUNT:-0}"
 
 # Single native C++20 binary: Muse-Glimmer-1.5-30B-NVFP4 / Coder393 + DFlash-2 + 50L Vision + Pairwise-DDTree/SAM + 4x262K / 1M BF16 KV + HTTP/SSE API + Web UI (zero Python)
 exec "$ROOT_DIR/build/pico-muse" \

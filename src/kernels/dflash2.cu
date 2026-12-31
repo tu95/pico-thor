@@ -647,15 +647,19 @@ __global__ void k_df_fill_block_ids(int32_t* __restrict__ block_ids,
     if (i < kDfBlock) block_ids[i] = (i == 0) ? (d_meta ? d_meta->anchor_token : anchor) : kDfMaskToken;
 }
 
+struct DfAnchors8 {
+    int32_t v[kMaxSlots];
+};
+
 __global__ void k_df_fill_block_ids_batch(int32_t* __restrict__ block_ids,
                                           int B,
-                                          int32_t a0, int32_t a1, int32_t a2, int32_t a3) {
+                                          DfAnchors8 anchors) {
     int i = threadIdx.x;
     if (i >= B * kDfBlock) return;
     int b = i >> 3;
     int j = i & 7;
-    int32_t anc = (b == 0) ? a0 : ((b == 1) ? a1 : ((b == 2) ? a2 : a3));
-    block_ids[i] = (j == 0) ? anc : kDfMaskToken;
+    if (b >= kMaxSlots) return;
+    block_ids[i] = (j == 0) ? anchors.v[b] : kDfMaskToken;
 }
 
 // Pack rows 1..7 of each slot's 8-token block from normed[B*8, 2048] -> pred_h[B*7, 2048]
@@ -1580,12 +1584,10 @@ void dflash2_draft_batch(cublasHandle_t cublas,
 
     const int T_tot = B * kDfBlock;
     const int P_tot = B * kDfDrafts;
-    const int32_t a0 = h_anchors[0];
-    const int32_t a1 = (B > 1) ? h_anchors[1] : 0;
-    const int32_t a2 = (B > 2) ? h_anchors[2] : 0;
-    const int32_t a3 = (B > 3) ? h_anchors[3] : 0;
+    DfAnchors8 anc{};
+    for (int b = 0; b < B && b < kMaxSlots; ++b) anc.v[b] = h_anchors[b];
 
-    k_df_fill_block_ids_batch<<<1, 32, 0, stream>>>(ws.block_ids, B, a0, a1, a2, a3);
+    k_df_fill_block_ids_batch<<<1, T_tot, 0, stream>>>(ws.block_ids, B, anc);
     embed_lookup_bf16(target_embed, ws.block_ids, ws.residual, T_tot, false, stream);
 
     const size_t layer_stride = (size_t)kDfRingCap * kDfKVHeads * kDfHeadDim;

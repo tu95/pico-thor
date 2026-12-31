@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <queue>
 
 namespace muse {
 namespace {
@@ -364,37 +365,121 @@ bool MuseTokenizer::load(const std::string& model_dir, std::string& err) {
 void MuseTokenizer::bpe_encode_piece(std::string_view piece, std::vector<int32_t>& out) const {
     if (piece.empty()) return;
     if (ignore_merges_) {
-        auto it = piece_to_id_.find(std::string(piece));
+        auto it = piece_to_id_.find(piece);
         if (it != piece_to_id_.end()) {
             out.push_back(it->second);
             return;
         }
     }
-    std::vector<int32_t> ids;
-    ids.reserve(piece.size());
+    if (piece.size() == 1) {
+        int32_t id = byte_to_id_[static_cast<unsigned char>(piece[0])];
+        if (id >= 0) out.push_back(id);
+        return;
+    }
+
+    // Fast stack-buffered path for short pieces (<= 64 bytes: 99.9% of words, 0 heap allocs!)
+    if (piece.size() <= 64) {
+        int32_t ids[64];
+        size_t len = 0;
+        for (unsigned char c : piece) {
+            int32_t id = byte_to_id_[c];
+            if (id >= 0) ids[len++] = id;
+        }
+        while (len >= 2) {
+            int32_t best_rank = std::numeric_limits<int32_t>::max();
+            int32_t best_merged = -1;
+            size_t best_pos = 0;
+            for (size_t i = 0; i + 1 < len; ++i) {
+                uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ids[i])) << 32)
+                             | static_cast<uint32_t>(ids[i + 1]);
+                auto it = merges_.find(key);
+                if (it != merges_.end() && it->second.rank < best_rank) {
+                    best_rank = it->second.rank;
+                    best_merged = it->second.merged_id;
+                    best_pos = i;
+                }
+            }
+            if (best_merged < 0) break;
+            ids[best_pos] = best_merged;
+            for (size_t i = best_pos + 1; i + 1 < len; ++i) ids[i] = ids[i + 1];
+            --len;
+        }
+        out.insert(out.end(), ids, ids + len);
+        return;
+    }
+
+    // O(L log L) doubly-linked-list + min-heap BPE for long symbol/token runs (100% bit-exact tie-breaking: min rank, leftmost index)
+    struct Node {
+        int32_t id;
+        int32_t prev;
+        int32_t next;
+        bool    alive;
+    };
+    std::vector<Node> nodes;
+    nodes.reserve(piece.size());
     for (unsigned char c : piece) {
         int32_t id = byte_to_id_[c];
-        if (id >= 0) ids.push_back(id);
-    }
-    while (ids.size() >= 2) {
-        int32_t best_rank = std::numeric_limits<int32_t>::max();
-        int32_t best_merged = -1;
-        size_t best_pos = 0;
-        for (size_t i = 0; i + 1 < ids.size(); ++i) {
-            uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ids[i])) << 32)
-                         | static_cast<uint32_t>(ids[i + 1]);
-            auto it = merges_.find(key);
-            if (it != merges_.end() && it->second.rank < best_rank) {
-                best_rank = it->second.rank;
-                best_merged = it->second.merged_id;
-                best_pos = i;
-            }
+        if (id >= 0) {
+            int32_t idx = static_cast<int32_t>(nodes.size());
+            nodes.push_back(Node{id, idx - 1, idx + 1, true});
         }
-        if (best_merged < 0) break;
-        ids[best_pos] = best_merged;
-        ids.erase(ids.begin() + static_cast<ptrdiff_t>(best_pos + 1));
     }
-    out.insert(out.end(), ids.begin(), ids.end());
+    const int32_t L = static_cast<int32_t>(nodes.size());
+    if (L == 0) return;
+    nodes.back().next = -1;
+    if (L == 1) {
+        out.push_back(nodes[0].id);
+        return;
+    }
+
+    struct HeapEntry {
+        int32_t rank;
+        int32_t left;
+        int32_t right;
+        int32_t exp_l;
+        int32_t exp_r;
+        int32_t merged_id;
+        bool operator>(const HeapEntry& o) const noexcept {
+            return (rank != o.rank) ? (rank > o.rank) : (left > o.left);
+        }
+    };
+    std::vector<HeapEntry> heap_buf;
+    heap_buf.reserve(static_cast<size_t>(L));
+    std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> pq(
+        std::greater<HeapEntry>{}, std::move(heap_buf));
+
+    auto try_push = [&](int32_t l, int32_t r) {
+        if (l < 0 || r < 0) return;
+        uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(nodes[l].id)) << 32)
+                     | static_cast<uint32_t>(nodes[r].id);
+        auto it = merges_.find(key);
+        if (it != merges_.end()) {
+            pq.push(HeapEntry{it->second.rank, l, r, nodes[l].id, nodes[r].id, it->second.merged_id});
+        }
+    };
+
+    for (int32_t i = 0; i + 1 < L; ++i) try_push(i, i + 1);
+
+    while (!pq.empty()) {
+        HeapEntry e = pq.top();
+        pq.pop();
+        if (!nodes[e.left].alive || !nodes[e.right].alive) continue;
+        if (nodes[e.left].next != e.right) continue;
+        if (nodes[e.left].id != e.exp_l || nodes[e.right].id != e.exp_r) continue;
+
+        nodes[e.left].id = e.merged_id;
+        int32_t rr = nodes[e.right].next;
+        nodes[e.left].next = rr;
+        if (rr >= 0) nodes[rr].prev = e.left;
+        nodes[e.right].alive = false;
+
+        try_push(nodes[e.left].prev, e.left);
+        try_push(e.left, rr);
+    }
+
+    for (int32_t cur = 0; cur >= 0; cur = nodes[cur].next) {
+        if (nodes[cur].alive) out.push_back(nodes[cur].id);
+    }
 }
 
 void MuseTokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& out) const {

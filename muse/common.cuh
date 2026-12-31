@@ -398,6 +398,19 @@ struct GpuBuf {
         CUDA_CHECK(cudaMalloc(&ptr, n));
         bytes = n;
     }
+    bool try_alloc(size_t n) {
+        free();
+        if (n == 0) return true;
+        cudaError_t e = cudaMalloc(&ptr, n);
+        if (e != cudaSuccess) {
+            ptr = nullptr;
+            bytes = 0;
+            (void)cudaGetLastError();
+            return false;
+        }
+        bytes = n;
+        return true;
+    }
     void zero(cudaStream_t st = nullptr) {
         if (ptr && bytes) CUDA_CHECK(cudaMemsetAsync(ptr, 0, bytes, st));
     }

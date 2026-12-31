@@ -749,9 +749,14 @@ public:
   virtual void on_idle() {}
 };
 
+#ifndef CPPHTTPLIB_THREAD_POOL_MAX_QUEUED_REQUESTS
+#define CPPHTTPLIB_THREAD_POOL_MAX_QUEUED_REQUESTS 1024
+#endif
+
 class ThreadPool final : public TaskQueue {
 public:
-  explicit ThreadPool(size_t n, size_t mqr = 0)
+  explicit ThreadPool(size_t n,
+                      size_t mqr = CPPHTTPLIB_THREAD_POOL_MAX_QUEUED_REQUESTS)
       : shutdown_(false), max_queued_requests_(mqr) {
     while (n) {
       threads_.emplace_back(worker(*this));
@@ -4238,15 +4243,23 @@ inline void skip_content_with_length(Stream &strm, uint64_t len) {
 }
 
 inline bool read_content_without_length(Stream &strm,
-                                        ContentReceiverWithProgress out) {
+                                        ContentReceiverWithProgress out,
+                                        size_t payload_max_length,
+                                        bool &exceed_payload_max_length) {
   char buf[CPPHTTPLIB_RECV_BUFSIZ];
   uint64_t r = 0;
   for (;;) {
     auto n = strm.read(buf, CPPHTTPLIB_RECV_BUFSIZ);
     if (n <= 0) { return true; }
 
+    auto un = static_cast<uint64_t>(n);
+    if (un > payload_max_length || r > payload_max_length - un) {
+      exceed_payload_max_length = true;
+      return false;
+    }
+
     if (!out(buf, static_cast<size_t>(n), r, 0)) { return false; }
-    r += static_cast<uint64_t>(n);
+    r += un;
   }
 
   return true;
@@ -4254,7 +4267,9 @@ inline bool read_content_without_length(Stream &strm,
 
 template <typename T>
 inline bool read_content_chunked(Stream &strm, T &x,
-                                 ContentReceiverWithProgress out) {
+                                 ContentReceiverWithProgress out,
+                                 size_t payload_max_length,
+                                 bool &exceed_payload_max_length) {
   const auto bufsiz = 16;
   char buf[bufsiz];
 
@@ -4263,6 +4278,7 @@ inline bool read_content_chunked(Stream &strm, T &x,
   if (!line_reader.getline()) { return false; }
 
   unsigned long chunk_len;
+  uint64_t total_read = 0;
   while (true) {
     char *end_ptr;
 
@@ -4273,9 +4289,16 @@ inline bool read_content_chunked(Stream &strm, T &x,
 
     if (chunk_len == 0) { break; }
 
+    if (chunk_len > payload_max_length ||
+        total_read > payload_max_length - chunk_len) {
+      exceed_payload_max_length = true;
+      return false;
+    }
+
     if (!read_content_with_length(strm, chunk_len, nullptr, out)) {
       return false;
     }
+    total_read += chunk_len;
 
     if (!line_reader.getline()) { return false; }
 
@@ -4382,14 +4405,15 @@ bool read_content(Stream &strm, T &x, size_t payload_max_length, int &status,
         auto exceed_payload_max_length = false;
 
         if (is_chunked_transfer_encoding(x.headers)) {
-          ret = read_content_chunked(strm, x, out);
+          ret = read_content_chunked(strm, x, out, payload_max_length,
+                                     exceed_payload_max_length);
         } else if (!has_header(x.headers, "Content-Length")) {
-          ret = read_content_without_length(strm, out);
+          ret = read_content_without_length(strm, out, payload_max_length,
+                                            exceed_payload_max_length);
         } else {
           auto len = get_header_value_u64(x.headers, "Content-Length", 0, 0);
           if (len > payload_max_length) {
             exceed_payload_max_length = true;
-            skip_content_with_length(strm, len);
             ret = false;
           } else if (len > 0) {
             ret = read_content_with_length(strm, len, std::move(progress), out);
@@ -6427,8 +6451,10 @@ inline bool Server::write_response_core(Stream &strm, bool close_connection,
 
   // Prepare additional headers
   if (close_connection || req.get_header_value("Connection") == "close") {
-    res.set_header("Connection", "close");
-  } else {
+    if (!res.has_header("Connection")) {
+      res.set_header("Connection", "close");
+    }
+  } else if (!res.has_header("Connection")) {
     std::string s = "timeout=";
     s += std::to_string(keep_alive_timeout_sec_);
     s += ", max=";
@@ -6828,6 +6854,9 @@ inline bool Server::listen_internal() {
 inline bool Server::routing(Request &req, Response &res, Stream &strm) {
   if (pre_routing_handler_ &&
       pre_routing_handler_(req, res) == HandlerResponse::Handled) {
+    if (detail::expect_content(req) && !res.has_header("Connection")) {
+      res.set_header("Connection", "close");
+    }
     return true;
   }
 
@@ -7206,9 +7235,20 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
           });
     }
 
+    if (detail::case_ignore::equal(res.get_header_value("Connection"),
+                                   "close")) {
+      connection_closed = true;
+      close_connection = true;
+    }
+
     return write_response_with_content(strm, close_connection, req, res);
   } else {
     if (res.status == -1) { res.status = StatusCode::NotFound_404; }
+    if (res.status == StatusCode::PayloadTooLarge_413 ||
+        res.status == StatusCode::BadRequest_400) {
+      connection_closed = true;
+      close_connection = true;
+    }
 
     return write_response(strm, close_connection, req, res);
   }

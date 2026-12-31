@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace pico_http {
@@ -53,6 +54,7 @@ private:
     Qwen4Tokenizer tok_;
     pico::TokenClassTable tok_class_tbl_;
     MetricsStore metrics_;
+    std::mutex stop_mu_;
     std::atomic<bool> stopping_{false};
     std::unique_ptr<Impl> impl_;
 };

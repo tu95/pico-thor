@@ -53,7 +53,8 @@ Dual-Thor PP=2 interconnect overrides (--qwen4-pp1 / --qwen4-pp2):
 
 Muse-Glimmer-1.5-30B overrides (muse.service):
   PICO_MUSE_ROOT, PICO_MUSE_MODEL_DIR, PICO_MUSE_DFLASH2_DIR, PICO_MUSE_SUBSPACE,
-  PICO_MUSE_SUBSPACE_ALPHA, PICO_EFFORT (default low), PICO_MAX_CONTEXT (default 1048576)
+  PICO_MUSE_SUBSPACE_ALPHA, PICO_EFFORT (default low), PICO_MAX_CONTEXT (default 1048576),
+  PICO_MAX_SLOTS (default 1 for 1M context; requires MAX_SLOTS * MAX_CONTEXT <= 1048576)
 EOF
             exit 0
             ;;
@@ -154,6 +155,19 @@ else
     SUBSPACE_PATH="${PICO_MUSE_SUBSPACE:-$MUSE_ROOT/abliteration_edit.safetensors}"
     EFFORT="${PICO_EFFORT:-low}"
     MAX_CONTEXT="${PICO_MAX_CONTEXT:-1048576}"
+    if [[ -n "${PICO_MAX_SLOTS:-}" ]]; then
+        MAX_SLOTS="$PICO_MAX_SLOTS"
+    elif (( MAX_CONTEXT <= 262144 )); then
+        MAX_SLOTS=4
+    elif (( MAX_CONTEXT <= 524288 )); then
+        MAX_SLOTS=2
+    else
+        MAX_SLOTS=1
+    fi
+    if (( MAX_SLOTS < 1 || MAX_CONTEXT < 1024 || MAX_SLOTS * MAX_CONTEXT > 1048576 )); then
+        echo "[install_service] ERROR: --muse requires MAX_SLOTS * MAX_CONTEXT <= 1048576 (got ${MAX_SLOTS} * ${MAX_CONTEXT} = $((MAX_SLOTS * MAX_CONTEXT)))." >&2
+        exit 2
+    fi
     ALIAS="${PICO_ALIAS:-muse-glimmer-1.5-30b}"
     HUGEPAGES="${PICO_HUGEPAGES:-24870}"
 fi
@@ -200,6 +214,11 @@ ENV_LINES=(
     "Environment=PICO_HOST=${HOST}"
     "Environment=PICO_PORT=${PORT}"
     "Environment=PICO_HUGEPAGES=${HUGEPAGES}"
+    "Environment=MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}"
+    "Environment=MALLOC_MMAP_THRESHOLD_=${MALLOC_MMAP_THRESHOLD_:-131072}"
+    "Environment=MALLOC_TRIM_THRESHOLD_=${MALLOC_TRIM_THRESHOLD_:-131072}"
+    "Environment=OMP_WAIT_POLICY=${OMP_WAIT_POLICY:-PASSIVE}"
+    "Environment=GOMP_SPINCOUNT=${GOMP_SPINCOUNT:-0}"
 )
 
 if [[ "$ENGINE" == "qwen4" || "$ENGINE" == "qwen4-pp1" || "$ENGINE" == "qwen4-pp2" ]]; then
@@ -249,6 +268,7 @@ else
     ENV_LINES+=(
         "Environment=PICO_MUSE_MODEL_DIR=${MODEL_DIR}"
         "Environment=PICO_EFFORT=${EFFORT}"
+        "Environment=PICO_MAX_SLOTS=${MAX_SLOTS}"
     )
     if [[ -n "$DFLASH2_DIR" && ( -d "$DFLASH2_DIR" || "$DFLASH2_DIR" == "none" || "$DFLASH2_DIR" == "off" ) ]]; then
         ENV_LINES+=("Environment=PICO_MUSE_DFLASH2_DIR=${DFLASH2_DIR}")

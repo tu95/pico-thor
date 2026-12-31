@@ -42,6 +42,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 
 namespace pico_sec {
 
@@ -202,23 +205,57 @@ inline bool constant_time_bytes_eq(const uint8_t* a, const uint8_t* b, size_t n)
     return diff == 0;
 }
 
+inline bool sec_random_bytes(uint8_t* dst, size_t len) noexcept {
+    if (len == 0) return true;
+    size_t off = 0;
+#ifdef __linux__
+    while (off < len) {
+        ssize_t r = ::getrandom(dst + off, len - off, 0);
+        if (r > 0) {
+            off += static_cast<size_t>(r);
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (off == len) return true;
+#endif
+    int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        while (off < len) {
+            ssize_t r = ::read(fd, dst + off, len - off);
+            if (r > 0) {
+                off += static_cast<size_t>(r);
+                continue;
+            }
+            if (r < 0 && errno == EINTR) continue;
+            break;
+        }
+        ::close(fd);
+    }
+    if (off < len) {
+        // Last-resort OS CSPRNG fallback via std::random_device per word
+        std::random_device rd;
+        while (off < len) {
+            uint32_t v = rd();
+            size_t take = std::min<size_t>(sizeof(v), len - off);
+            std::memcpy(dst + off, &v, take);
+            off += take;
+        }
+    }
+    return true;
+}
+
 inline std::string sec_random_hex(size_t n) {
     static constexpr char kHex[] = "0123456789abcdef";
-    thread_local std::mt19937_64 rng([]() {
-        std::random_device rd;
-        uint64_t s1 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
-        uint64_t s2 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
-        uint64_t ts = static_cast<uint64_t>(
-            std::chrono::high_resolution_clock::now().time_since_epoch().count());
-        return s1 ^ (s2 + 0x9e3779b97f4a7c15ULL) ^ ts;
-    }());
+    const size_t nbytes = (n + 1) / 2;
+    std::vector<uint8_t> buf(nbytes, 0);
+    sec_random_bytes(buf.data(), buf.size());
     std::string out;
     out.reserve(n);
-    while (out.size() < n) {
-        uint64_t v = rng();
-        for (int i = 0; i < 16 && out.size() < n; ++i) {
-            out.push_back(kHex[(v >> (i * 4)) & 0xF]);
-        }
+    for (size_t i = 0; i < nbytes && out.size() < n; ++i) {
+        out.push_back(kHex[(buf[i] >> 4) & 0xF]);
+        if (out.size() < n) out.push_back(kHex[buf[i] & 0xF]);
     }
     return out;
 }
@@ -562,24 +599,43 @@ inline std::string extract_origin_host_port(std::string_view origin) {
     return lower_ascii(trim_ascii(rest));
 }
 
+inline std::string normalize_origin(std::string_view origin) {
+    std::string s = lower_ascii(trim_ascii(origin));
+    while (!s.empty() && s.back() == '/') s.pop_back();
+    if (s.empty() || s == "null") return "";
+    auto p = s.find("://");
+    if (p == std::string::npos || p == 0 || p + 3 >= s.size()) return "";
+    if (s.find('/', p + 3) != std::string::npos) return "";
+    return s;
+}
+
 inline bool check_same_origin(const httplib::Request& req, httplib::Response& res,
                               const std::string& cors_origin = "") {
-    if (!cors_origin.empty()) return true;
+    const std::string allow_cors =
+        (!cors_origin.empty() && cors_origin != "*") ? normalize_origin(cors_origin) : "";
+
+    bool origin_matches_cors = false;
+    if (req.has_header("Origin")) {
+        const std::string orig = trim_ascii(req.get_header_value("Origin"));
+        if (!orig.empty()) {
+            const std::string orig_norm = normalize_origin(orig);
+            const std::string orig_hp = extract_origin_host_port(orig);
+            const std::string host_hp = lower_ascii(trim_ascii(req.get_header_value("Host")));
+            const bool same_host = (!host_hp.empty() && !orig_hp.empty() && orig_hp == host_hp);
+            origin_matches_cors = (!allow_cors.empty() && !orig_norm.empty() && orig_norm == allow_cors);
+            if (orig_norm.empty() || orig_hp.empty() || (!same_host && !origin_matches_cors)) {
+                send_sec_error(res, 403, "Cross-origin request rejected", cors_origin, "forbidden");
+                return false;
+            }
+        }
+    }
     if (req.has_header("Sec-Fetch-Site")) {
         const std::string sfs = lower_ascii(trim_ascii(req.get_header_value("Sec-Fetch-Site")));
         if (!sfs.empty() && sfs != "same-origin" && sfs != "none") {
-            send_sec_error(res, 403, "Cross-site request rejected", cors_origin, "forbidden");
-            return false;
-        }
-    }
-    if (req.has_header("Origin")) {
-        const std::string orig = trim_ascii(req.get_header_value("Origin"));
-        const std::string orig_hp = extract_origin_host_port(orig);
-        const std::string host_hp = lower_ascii(trim_ascii(req.get_header_value("Host")));
-        if (!orig.empty() && (lower_ascii(orig) == "null" || orig_hp.empty() ||
-                              (!host_hp.empty() && orig_hp != host_hp))) {
-            send_sec_error(res, 403, "Cross-origin request rejected", cors_origin, "forbidden");
-            return false;
+            if (!origin_matches_cors) {
+                send_sec_error(res, 403, "Cross-site request rejected", cors_origin, "forbidden");
+                return false;
+            }
         }
     }
     return true;
@@ -885,6 +941,42 @@ inline ojson prune_json_budget(const ojson& src, size_t& budget, bool& cut, int 
     return src;
 }
 
+inline constexpr int kMaxJsonNestingDepth = 64;
+
+inline bool check_json_nesting_depth(std::string_view raw, int max_depth = kMaxJsonNestingDepth) noexcept {
+    int depth = 0;
+    bool in_str = false;
+    bool esc = false;
+    for (char c : raw) {
+        if (in_str) {
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '{' || c == '[') {
+            if (++depth > max_depth) return false;
+        } else if (c == '}' || c == ']') {
+            if (depth > 0) --depth;
+        }
+    }
+    return true;
+}
+
+inline ojson parse_json_safe(std::string_view raw, int max_depth = kMaxJsonNestingDepth) {
+    if (!check_json_nesting_depth(raw, max_depth)) {
+        throw std::invalid_argument("JSON nesting depth exceeds maximum allowed limit (" +
+                                    std::to_string(max_depth) + ")");
+    }
+    return ojson::parse(raw);
+}
+
 inline std::pair<std::string, bool> bounded_json_dump(const ojson& j,
                                                       size_t max_bytes = kMaxMonitorDumpBytes,
                                                       int indent = 2) {
@@ -1014,22 +1106,43 @@ inline bool is_disallowed_sockaddr(const struct sockaddr* sa) noexcept {
             if (b[i] != 0) { all_zero_15 = false; break; }
         }
         if (all_zero_15 && (b[15] == 0 || b[15] == 1)) return true;
-        // IPv4-mapped ::ffff:a.b.c.d or IPv4-compatible
-        bool zero_10 = true;
-        for (int i = 0; i < 10; ++i) {
-            if (b[i] != 0) { zero_10 = false; break; }
+        // IPv4-mapped ::ffff:a.b.c.d, IPv4-compatible ::a.b.c.d, or IPv4-translated ::ffff:0:a.b.c.d
+        bool zero_8 = true;
+        for (int i = 0; i < 8; ++i) {
+            if (b[i] != 0) { zero_8 = false; break; }
         }
-        if (zero_10 && ((b[10] == 0xff && b[11] == 0xff) || (b[10] == 0 && b[11] == 0))) {
+        if (zero_8 &&
+            ((b[8] == 0 && b[9] == 0 && ((b[10] == 0xff && b[11] == 0xff) || (b[10] == 0 && b[11] == 0))) ||
+             (b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0))) {
             uint32_t v4 = (static_cast<uint32_t>(b[12]) << 24) |
                           (static_cast<uint32_t>(b[13]) << 16) |
                           (static_cast<uint32_t>(b[14]) << 8) |
                           static_cast<uint32_t>(b[15]);
             return is_disallowed_ipv4_host_order(v4);
         }
+        // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+        if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b) {
+            bool nat64_wk = true;
+            for (int i = 4; i < 12; ++i) {
+                if (b[i] != 0) { nat64_wk = false; break; }
+            }
+            if (nat64_wk || (b[4] == 0x00 && b[5] == 0x01)) return true;
+        }
+        // 6to4 2002::/16 (embeds arbitrary IPv4 address in bytes 2..5)
+        if (b[0] == 0x20 && b[1] == 0x02) return true;
+        // Teredo 2001:0000::/32
+        if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00) return true;
+        // Discard-Only 100::/64
+        if (b[0] == 0x01 && b[1] == 0x00 && b[2] == 0x00 && b[3] == 0x00 &&
+            b[4] == 0x00 && b[5] == 0x00 && b[6] == 0x00 && b[7] == 0x00) return true;
+        // Benchmarking 2001:2::/48
+        if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x02 &&
+            b[4] == 0x00 && b[5] == 0x00) return true;
         // Unique Local fc00::/7
         if ((b[0] & 0xfe) == 0xfc) return true;
-        // Link-local fe80::/10
+        // Link-local fe80::/10 and deprecated site-local fec0::/10
         if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return true;
+        if (b[0] == 0xfe && (b[1] & 0xc0) == 0xc0) return true;
         // Multicast ff00::/8
         if (b[0] == 0xff) return true;
         // Documentation 2001:db8::/32

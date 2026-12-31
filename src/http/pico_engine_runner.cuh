@@ -61,6 +61,7 @@ private:
 
     pico::Engine& eng_;
     EngineInfo info_;
+    std::mutex lifecycle_mu_;
     std::atomic<bool> alive_{false};
     std::atomic<bool> stop_{false};
     std::thread worker_;

@@ -459,6 +459,8 @@ void SlotState::reset(cudaStream_t st) {
 Engine::~Engine() {
     join_bg_ple();
     join_dec_ple();
+    ple_bg_worker_.shutdown();
+    dec_ple_bg_worker_.shutdown();
     if (stream_main_) cudaStreamSynchronize(stream_main_);
     if (stream_commit_) cudaStreamSynchronize(stream_commit_);
     for (int s = 0; s < kMaxSlots; ++s) {
@@ -2370,6 +2372,10 @@ void Engine::forward_target_varlen(int B_dec, int blk_dec,
     const bool use_df2 = cfg_.enable_dflash && weights_.dflash2.loaded;
 
     // 1) Pack all token IDs into h_ids_pinned_ -> H2D ws_token_ids_ (and upload BatchStepMeta if decoding)
+    if (ple_h2d_pending_) {
+        CUDA_CHECK(cudaEventSynchronize(ev_ple_h2d_));
+        ple_h2d_pending_ = false;
+    }
     if (T_dec > 0) {
         std::memcpy(h_ids_pinned_, h_dec_tokens_flat, (size_t)T_dec * sizeof(int32_t));
     }
@@ -3408,12 +3414,12 @@ int Engine::find_best_checkpoint(const SlotState& slot,
 }
 
 void Engine::join_bg_ple() {
-    if (ple_bg_th_.joinable()) ple_bg_th_.join();
+    ple_bg_worker_.wait();
     ple_bg_count_ = 0;
 }
 
 void Engine::join_dec_ple() {
-    if (dec_ple_bg_th_.joinable()) dec_ple_bg_th_.join();
+    dec_ple_bg_worker_.wait();
     dec_ple_bg_B_ = 0;
 }
 
@@ -4082,8 +4088,9 @@ void Engine::step_prefill_chunk(ActiveSession& s, bool allow_ple_prefetch, bool 
         ple_bg_entries_[0] = PleBgEntry{s.slot_id, next_off, next_chunk, 0};
         ple_bg_count_ = 1;
         ple_bg_buf_   = next_buf;
-        ple_bg_th_ = std::thread([this, next_prev, ids = std::move(next_ids), dst_buf]() {
-            weights_.ple_disk.lookup_bf16(next_prev, ids.data(), (int)ids.size(), dst_buf);
+        std::array<int32_t, 2> np = {next_prev[0], next_prev[1]};
+        ple_bg_worker_.submit([this, np, ids = std::move(next_ids), dst_buf]() {
+            weights_.ple_disk.lookup_bf16(np.data(), ids.data(), (int)ids.size(), dst_buf);
         });
     };
     if (spawn_next_ple) {
@@ -4401,11 +4408,16 @@ void Engine::step_decode_batch(std::vector<ActiveSession*>& decs) {
                 dec_ple_bg_sids_[i] = next_sids[i];
                 dec_ple_bg_toks_[i] = next_toks[i];
             }
-            dec_ple_bg_th_ = std::thread([this, n_next, next_prev]() {
+            std::array<std::array<int32_t, 2>, kMaxSlots> np{};
+            for (int i = 0; i < n_next; ++i) {
+                np[i][0] = next_prev[i][0];
+                np[i][1] = next_prev[i][1];
+            }
+            dec_ple_bg_worker_.submit([this, n_next, np]() {
                 int32_t pa[kMaxSlots][2];
                 for (int i = 0; i < n_next; ++i) {
-                    pa[i][0] = next_prev[i][0];
-                    pa[i][1] = next_prev[i][1];
+                    pa[i][0] = np[i][0];
+                    pa[i][1] = np[i][1];
                 }
                 weights_.ple_disk.lookup_bf16_batch(n_next, pa, dec_ple_bg_toks_, 1, h_ple_dec_pinned_);
             });
@@ -5557,7 +5569,7 @@ int Engine::step_mixed_batch(std::vector<ActiveSession*>& prefills,
                 }
                 ple_bg_count_ = cnt;
                 ple_bg_buf_   = next_buf;
-                ple_bg_th_ = std::thread([this, jobs = std::move(jobs), dst_buf]() {
+                ple_bg_worker_.submit([this, jobs = std::move(jobs), dst_buf]() {
                     PleDiskReader::VarlenSlice slices[kMaxSlots];
                     const int n = (int)jobs.size();
                     for (int i = 0; i < n; ++i) {

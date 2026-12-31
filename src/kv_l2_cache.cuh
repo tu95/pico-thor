@@ -24,12 +24,13 @@ struct KvL2Config {
 };
 
 struct KvL2Match {
-    bool     found         = false;
-    int      pos           = 0;
-    uint64_t full_hash64   = 0;
-    bool     has_df_ring   = false;
-    int      df_valid_from = 0;
-    int      entry_idx     = -1;
+    bool           found         = false;
+    int            pos           = 0;
+    uint64_t       full_hash64   = 0;
+    bool           has_df_ring   = false;
+    int            df_valid_from = 0;
+    int            entry_idx     = -1;
+    const int32_t* prompt_tokens = nullptr;
 };
 
 struct KvL2Stats {

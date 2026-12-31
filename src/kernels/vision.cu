@@ -289,6 +289,7 @@ __global__ void k_vis_softmax_f32_to_bf16(float* __restrict__ S,          // [ro
         local_max = fmaxf(local_max, sr[j]);
     }
     __shared__ float sm[8];
+    __shared__ float sm_sum[8];
     const int lane = threadIdx.x & 31;
     const int wid  = threadIdx.x >> 5;
     local_max = warp_reduce_max(local_max);
@@ -310,15 +311,15 @@ __global__ void k_vis_softmax_f32_to_bf16(float* __restrict__ S,          // [ro
         local_sum += e;
     }
     local_sum = warp_reduce_sum(local_sum);
-    if (lane == 0) sm[wid] = local_sum;
+    if (lane == 0) sm_sum[wid] = local_sum;
     __syncthreads();
     if (wid == 0) {
-        float v = (lane < 8) ? sm[lane] : 0.0f;
+        float v = (lane < 8) ? sm_sum[lane] : 0.0f;
         v = warp_reduce_sum(v);
-        if (lane == 0) sm[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
+        if (lane == 0) sm_sum[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
     }
     __syncthreads();
-    const float inv_sum = sm[0];
+    const float inv_sum = sm_sum[0];
 
     // Pass 3: normalize and round to BF16
     for (int j = threadIdx.x; j < frame_len; j += blockDim.x) {

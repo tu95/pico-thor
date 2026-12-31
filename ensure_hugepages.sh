@@ -7,7 +7,28 @@
 set -euo pipefail
 
 TARGET="${PICO_HUGEPAGES:-21760}"
+MIN_HOST_RAM_GIB="${PICO_MIN_HOST_RAM_GIB:-12}"
 HP_FILE="/proc/sys/vm/nr_hugepages"
+
+# Guardrail: ensure at least 12 GiB of normal host RAM remains unallocated to HugePages
+# so OS, page cache, glibc heap, and network buffers never starve into swap thrashing.
+if [[ -r /proc/meminfo ]]; then
+    MEM_TOTAL_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+    HP_SIZE_KB="$(awk '/^Hugepagesize:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+    HP_SIZE_KB="${HP_SIZE_KB:-2048}"
+    if [[ -n "$MEM_TOTAL_KB" && "$MEM_TOTAL_KB" =~ ^[0-9]+$ && "$HP_SIZE_KB" =~ ^[0-9]+$ && "$HP_SIZE_KB" -gt 0 ]]; then
+        MIN_HOST_KB=$(( MIN_HOST_RAM_GIB * 1024 * 1024 ))
+        if (( MEM_TOTAL_KB <= MIN_HOST_KB )); then
+            MAX_SAFE_HP=0
+        else
+            MAX_SAFE_HP=$(( (MEM_TOTAL_KB - MIN_HOST_KB) / HP_SIZE_KB ))
+        fi
+        if (( TARGET > MAX_SAFE_HP )); then
+            echo "[pico-qwen4-guard] WARNING: requested PICO_HUGEPAGES=$TARGET would leave < ${MIN_HOST_RAM_GIB}GiB normal RAM (MemTotal=${MEM_TOTAL_KB}KiB, Hugepagesize=${HP_SIZE_KB}KiB); clamping to $MAX_SAFE_HP" >&2
+            TARGET="$MAX_SAFE_HP"
+        fi
+    fi
+fi
 
 if [[ -r "$HP_FILE" ]]; then
     CUR="$(cat "$HP_FILE")"

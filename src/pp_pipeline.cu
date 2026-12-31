@@ -1018,8 +1018,26 @@ struct PpImpl {
         bool slot_busy[kSlots]{};
         int write_idx = 0;
         int active_fd = -1;
-        bool stop = false;
+        std::atomic<bool> stop{false};
         std::string err;
+
+        ~RxRing() {
+            teardown();
+            if (inited) {
+                int dev = 0;
+                if (cudaGetDevice(&dev) == cudaSuccess) {
+                    for (int r = 0; r < kSlots; ++r) {
+                        if (ev_h2d[r]) cudaEventDestroy(ev_h2d[r]);
+                        if (ev_unpacked[r]) cudaEventDestroy(ev_unpacked[r]);
+                        if (ev_consumed[r]) cudaEventDestroy(ev_consumed[r]);
+                        if (d_hyper_slot[r]) cudaFree(d_hyper_slot[r]);
+                        if (d_aux_slot[r]) cudaFree(d_aux_slot[r]);
+                    }
+                    if (stream_rx_dma) cudaStreamDestroy(stream_rx_dma);
+                }
+                inited = false;
+            }
+        }
 
         void init_buffers() {
             if (inited) return;
@@ -1040,25 +1058,39 @@ struct PpImpl {
         }
 
         void teardown() {
-            stop = true;
-            if (active_fd >= 0) shutdown(active_fd, SHUT_RDWR);
+            int fd_to_close = -1;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop.store(true, std::memory_order_release);
+                fd_to_close = active_fd;
+            }
+            if (fd_to_close >= 0) shutdown(fd_to_close, SHUT_RDWR);
             cv_free.notify_all();
             cv_ready.notify_all();
             if (th.joinable()) th.join();
-            if (stream_rx_dma) CUDA_CHECK(cudaStreamSynchronize(stream_rx_dma));
-            ready_q.clear();
-            for (int r = 0; r < kSlots; ++r) slot_busy[r] = false;
-            write_idx = 0;
-            active_fd = -1;
-            stop = false;
-            err.clear();
+            if (stream_rx_dma) {
+                cudaError_t se = cudaStreamSynchronize(stream_rx_dma);
+                (void)se;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                ready_q.clear();
+                for (int r = 0; r < kSlots; ++r) slot_busy[r] = false;
+                write_idx = 0;
+                active_fd = -1;
+                stop.store(false, std::memory_order_release);
+                err.clear();
+            }
         }
 
         void attach(int fd) {
             init_buffers();
             if (active_fd == fd && th.joinable() && err.empty()) return;
             teardown();
-            active_fd = fd;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                active_fd = fd;
+            }
             th = std::thread([this, fd]() {
                 CUDA_CHECK(cudaSetDevice(0));
                 try {
@@ -1067,8 +1099,8 @@ struct PpImpl {
                         write_idx = (write_idx + 1) % kSlots;
                         {
                             std::unique_lock<std::mutex> lk(mu);
-                            cv_free.wait(lk, [&]() { return !slot_busy[r] || stop; });
-                            if (stop) break;
+                            cv_free.wait(lk, [&]() { return !slot_busy[r] || stop.load(std::memory_order_acquire); });
+                            if (stop.load(std::memory_order_acquire)) break;
                             slot_busy[r] = true;
                         }
                         CUDA_CHECK(cudaEventSynchronize(ev_h2d[r]));
@@ -1099,7 +1131,7 @@ struct PpImpl {
                             recv_ms = elapsed_ms(t_r0);
                             auto t_d0 = Clock::now();
                             std::memset(comp[r].ptr + comp_sz, 0, 16);
-                            pp_wire::bf16_hc4_decompress(comp[r].ptr, reinterpret_cast<uint16_t*>(hyper[r].ptr));
+                            pp_wire::bf16_hc4_decompress(comp[r].ptr, comp_sz, reinterpret_cast<uint16_t*>(hyper[r].ptr), count);
                             dec_ms = elapsed_ms(t_d0);
                         } else {
                             io_exact(fd, false, hyper[r].ptr, raw_bytes);
@@ -1121,10 +1153,7 @@ struct PpImpl {
 
                         bool in_dev = false;
                         if (is_gpu && comp_sz > 0) {
-                            uint32_t magic = 0, rT = 0;
-                            std::memcpy(&magic, comp[r].ptr, 4);
-                            std::memcpy(&rT, comp[r].ptr + 4, 4);
-                            require_pp(magic == pp_wire::kGpuWireMagic && rT == static_cast<uint32_t>(count), "GPU wire header");
+                            pp_wire::validate_gpu_hc4_packet(comp[r].ptr, comp_sz, count);
                             pp_wire::launch_gpu_hc4_unpack(
                                 comp[r].d_ptr, count,
                                 reinterpret_cast<uint16_t*>(d_hyper_slot[r]), stream_rx_dma);
@@ -1167,7 +1196,7 @@ struct PpImpl {
                     {
                         std::lock_guard<std::mutex> lk(mu);
                         err = ex.what();
-                        stop = true;
+                        stop.store(true, std::memory_order_release);
                     }
                     cv_ready.notify_all();
                 }
@@ -1179,7 +1208,7 @@ struct PpImpl {
             Frame fr;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                cv_ready.wait(lk, [&]() { return !ready_q.empty() || stop; });
+                cv_ready.wait(lk, [&]() { return !ready_q.empty() || stop.load(std::memory_order_acquire); });
                 if (ready_q.empty()) throw std::runtime_error(err.empty() ? "PP rx ring closed" : err);
                 fr = ready_q.front();
                 ready_q.pop_front();
@@ -1337,6 +1366,7 @@ void PdBench::serve_stage1(Engine& e) {
             int h[3]{};
             bool want_aux = false;
             bool image = false;
+            int aux_n_wire = 0;
             PpPacket q{};
             PpAccepted acc{};
             std::vector<int32_t> ids;
@@ -1450,7 +1480,7 @@ void PdBench::serve_stage1(Engine& e) {
                         zc.reap(fd);
                         while (!zc_hold.empty()) {
                             int hr = zc_hold.front();
-                            if (zc.has_completed && pp_wire::ZcTxRingState::seq_le(slot_zc_seq[hr], zc.completed_seq)) {
+                            if (zc.is_done(slot_zc_seq[hr])) {
                                 slot_zc_armed[hr] = false;
                                 zc_hold.pop_front();
                                 release_tx_slot(hr);
@@ -1481,8 +1511,8 @@ void PdBench::serve_stage1(Engine& e) {
             int32_t sh_prev[8][2];
             int32_t sh_ckpt[8][2][2];
             for (int s0 = 0; s0 < 8; ++s0) {
-                sh_prev[s0][0] = sh_prev[s0][1] = -1;
-                for (int c0 = 0; c0 < 2; ++c0) sh_ckpt[s0][c0][0] = sh_ckpt[s0][c0][1] = -1;
+                sh_prev[s0][0] = sh_prev[s0][1] = kEosTokenId;
+                for (int c0 = 0; c0 < 2; ++c0) sh_ckpt[s0][c0][0] = sh_ckpt[s0][c0][1] = kEosTokenId;
             }
             PpPacket sh_qs[2]{};
             auto alloc_ple_slot = [&]() -> int {
@@ -1562,11 +1592,11 @@ void PdBench::serve_stage1(Engine& e) {
                             io_exact(fd, false, &aux_n_wire, 4);
                             require_pp(aux_n_wire > 0 && aux_n_wire <= std::min(kDfWindow, n), "PP aux_n_wire");
                         }
-                        cmd.vis_meta[0] = aux_n_wire;
+                        cmd.aux_n_wire = aux_n_wire;
                         cmd.ids.resize(static_cast<size_t>(n));
                         io_exact(fd, false, cmd.ids.data(), 4 * static_cast<size_t>(n));
                         pp_wire::arm_quickack(fd);
-                        if (!pos) { sh_prev[slot][0] = -1; sh_prev[slot][1] = -1; }
+                        if (!pos) { sh_prev[slot][0] = kEosTokenId; sh_prev[slot][1] = kEosTokenId; }
                         if (cmd.image) {
                             io_exact(fd, false, cmd.vis_meta, sizeof(cmd.vis_meta));
                             int total_vis = cmd.vis_meta[0];
@@ -1794,7 +1824,7 @@ void PdBench::serve_stage1(Engine& e) {
 
                     const int cur_split = pp_wire::pp_split_layer();
                     const bool cap_aux = (cur_split > 20) && cmd.want_aux;
-                    const int exact_aux_n = (!cmd.image && cmd.vis_meta[0] > 0) ? cmd.vis_meta[0] : std::min(kDfWindow, n);
+                    const int exact_aux_n = (cmd.aux_n_wire > 0) ? cmd.aux_n_wire : std::min(kDfWindow, n);
                     const int aux_sub = cap_aux ? std::max(0, n - exact_aux_n) : std::max(0, n - kDfWindow);
                     const uint16_t* pre_ple = (cmd.ple_slot >= 0) ? reinterpret_cast<const uint16_t*>(ple_pool[cmd.ple_slot].ptr) : nullptr;
                     int ps_to_free = cmd.ple_slot;

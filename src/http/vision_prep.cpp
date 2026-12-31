@@ -580,9 +580,20 @@ std::vector<uint8_t> fetch_http_url(const std::string& url) {
     if (url.rfind("http://", 0) != 0) {
         throw VisionInputError("unsupported image URL scheme");
     }
+    // Reject CR/LF, whitespace, and non-ASCII/control characters anywhere in URL
+    // (blocks HTTP request-line / Host-header CRLF injection in host, path, and query).
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c >= 0x7F) {
+            throw VisionInputError("invalid control or whitespace character in remote image URL");
+        }
+    }
     size_t slash = url.find('/', 7);
     std::string host_port = (slash == std::string::npos) ? url.substr(7) : url.substr(7, slash - 7);
     std::string path = (slash == std::string::npos) ? "/" : url.substr(slash);
+    if (auto frag = path.find('#'); frag != std::string::npos) {
+        path.resize(frag);
+        if (path.empty()) path = "/";
+    }
     if (host_port.empty() || host_port.find('@') != std::string::npos ||
         host_port.find('?') != std::string::npos || host_port.find('#') != std::string::npos) {
         throw VisionInputError("invalid remote image URL authority");

@@ -82,8 +82,27 @@ public:
     }
 
     void cancel() {
-        cancelled_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cancelled_.store(true, std::memory_order_release);
+        }
         cv_.notify_all();
+    }
+
+    // Wait for the engine worker to call finish() and deliver authoritative GenEndStats
+    // even after cancel() was triggered (e.g., early stop-string match).
+    bool wait_finish(GenEndStats& out_end, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto is_done = [&]() { return done_; };
+        if (timeout_ms > 0) {
+            if (!cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), is_done)) {
+                return false;
+            }
+        } else {
+            cv_.wait(lk, is_done);
+        }
+        out_end = end_stats_;
+        return true;
     }
 
     bool is_cancelled() const {

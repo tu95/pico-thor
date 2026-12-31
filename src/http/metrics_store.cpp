@@ -9,6 +9,9 @@
 #include <dirent.h>
 #include <fstream>
 #include <sstream>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace pico_http {
 
@@ -90,8 +93,9 @@ std::string collapse_line(std::string_view s, size_t limit = 240) {
     return out;
 }
 
-std::string schema_type_str(const ojson& spec) {
-    if (!spec.is_object()) return "";
+std::string schema_type_str(const ojson& spec, int depth = 0) {
+    constexpr int kMaxSchemaDepth = 64;
+    if (depth > kMaxSchemaDepth || !spec.is_object()) return "";
     std::string kind;
     if (auto it = spec.find("type"); it != spec.end()) {
         if (it->is_string()) {
@@ -109,7 +113,7 @@ std::string schema_type_str(const ojson& spec) {
         else if (spec.contains("oneOf") && spec["oneOf"].is_array()) opts = &spec["oneOf"];
         if (opts) {
             for (const auto& o : *opts) {
-                std::string t = schema_type_str(o);
+                std::string t = schema_type_str(o, depth + 1);
                 if (!t.empty()) {
                     if (!kind.empty()) kind.append(" | ");
                     kind.append(t);
@@ -120,7 +124,7 @@ std::string schema_type_str(const ojson& spec) {
         }
     }
     if (kind == "array" && spec.contains("items") && spec["items"].is_object()) {
-        std::string itype = schema_type_str(spec["items"]);
+        std::string itype = schema_type_str(spec["items"], depth + 1);
         if (!itype.empty()) kind = "array of " + itype;
     }
     return kind;
@@ -548,12 +552,14 @@ MetricsStore::SysSample MetricsStore::read_sys_sample() {
 }
 
 void MetricsStore::start_sampler(EngineRunner* runner) {
+    std::lock_guard<std::mutex> lk(sampler_lifecycle_mu_);
     if (sampler_thread_.joinable()) return;
     sampler_stop_.store(false, std::memory_order_release);
     sampler_thread_ = std::thread(&MetricsStore::sampler_loop, this, runner);
 }
 
 void MetricsStore::stop_sampler() {
+    std::lock_guard<std::mutex> lk(sampler_lifecycle_mu_);
     sampler_stop_.store(true, std::memory_order_release);
     state_cv_.notify_all();
     log_cv_.notify_all();
@@ -561,12 +567,17 @@ void MetricsStore::stop_sampler() {
 }
 
 void MetricsStore::sampler_loop(EngineRunner* runner) {
+#ifdef __GLIBC__
+    uint64_t idle_ticks = 0;
+#endif
     while (!sampler_stop_.load(std::memory_order_acquire)) {
         SysSample sys = read_sys_sample();
         EngineTelemetry tel = runner ? runner->telemetry() : EngineTelemetry{};
+        bool is_idle = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             last_sys_ = sys;
+            is_idle = (requests_in_flight_ == 0 && tel.live_state == "idle" && tel.queue.empty());
 
             auto push_hist = [](std::deque<double>& dq, double v) {
                 dq.push_back(v);
@@ -588,6 +599,18 @@ void MetricsStore::sampler_loop(EngineRunner* runner) {
                 push_hist(hist_slot_tok_s_[i], v);
             }
         }
+#ifdef __GLIBC__
+        if (is_idle) {
+            ++idle_ticks;
+            if (idle_ticks == 3 || (idle_ticks > 3 && (idle_ticks % 30) == 0)) {
+                ::malloc_trim(0);
+            }
+        } else {
+            idle_ticks = 0;
+        }
+#else
+        (void)is_idle;
+#endif
         notify_state_changed();
 
         for (int i = 0; i < 10 && !sampler_stop_.load(std::memory_order_acquire); ++i) {
@@ -1384,10 +1407,19 @@ void MetricsStore::monitor_record_tool_call(const std::string& id,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - it->clock0).count() * 1000.0) / 1000.0;
                 it->state = "generating";
             }
-            if (it->tool_calls.size() < 64) {
-                auto [a, cut] = truncate_monitor(arguments);
+            if (it->tool_calls.size() < kMaxMonitorToolCalls) {
+                std::string a = arguments;
+                bool cut = false;
+                if (a.size() > kMaxMonitorToolCallArgChars) {
+                    size_t take = kMaxMonitorToolCallArgChars;
+                    while (take > 0 && (static_cast<unsigned char>(a[take]) & 0xC0u) == 0x80u) --take;
+                    a.resize(take);
+                    cut = true;
+                }
                 it->tool_calls.push_back(MonitorRecord::CallItem{call_id, name, std::move(a)});
                 it->tool_calls_truncated = it->tool_calls_truncated || cut;
+            } else {
+                it->tool_calls_truncated = true;
             }
             break;
         }

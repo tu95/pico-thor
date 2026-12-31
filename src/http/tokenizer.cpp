@@ -6,16 +6,15 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <queue>
 #include <stdexcept>
+#include <thread>
 #include <utility>
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace pico_http {
 
@@ -685,6 +684,146 @@ void Qwen4Tokenizer::bpe_encode_piece(const char* data, size_t len, std::vector<
     }
 }
 
+namespace {
+
+// Single process-wide fixed-size worker pool for parallel BPE span encoding.
+// Replaces per-HTTP-thread libgomp TLS thread pools (which spawned 400+ dormant
+// threads and 111 glibc malloc arenas under concurrent HTTP workers).
+class TokenizerPool {
+public:
+    static constexpr size_t kWorkers = 3;  // 3 persistent workers + calling thread = 4-way parallel
+    static constexpr size_t kTotalShards = kWorkers + 1;
+
+    using EncodeRangeFn = void (*)(const void* ctx, size_t begin, size_t end,
+                                   std::vector<int32_t>& out);
+
+    static TokenizerPool& instance() {
+        static TokenizerPool pool;
+        return pool;
+    }
+
+    bool try_encode_parallel(const void* ctx, EncodeRangeFn fn, size_t n_spans,
+                             std::vector<int32_t>& out) {
+        std::unique_lock<std::mutex> dlk(dispatch_mu_, std::try_to_lock);
+        if (!dlk.owns_lock()) return false;
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_ctx_ = ctx;
+            cur_fn_ = fn;
+            cur_n_spans_ = n_spans;
+            done_workers_ = 0;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+
+        // Calling thread executes shard 0 directly (no cross-thread heap free).
+        std::vector<int32_t> shard0;
+        const size_t end0 = n_spans / kTotalShards;
+        shard0.reserve(end0 + (end0 >> 2));
+        fn(ctx, 0, end0, shard0);
+
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [&]() { return done_workers_ == kWorkers; });
+        }
+
+        size_t add = shard0.size();
+        for (size_t w = 0; w < kWorkers; ++w) add += worker_bufs_[w].size();
+        out.reserve(out.size() + add);
+        out.insert(out.end(), shard0.begin(), shard0.end());
+        for (size_t w = 0; w < kWorkers; ++w) {
+            out.insert(out.end(), worker_bufs_[w].begin(), worker_bufs_[w].end());
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_ctx_ = nullptr;
+            cur_fn_ = nullptr;
+            cur_n_spans_ = 0;
+        }
+        return true;
+    }
+
+private:
+    TokenizerPool() {
+        threads_.reserve(kWorkers);
+        for (size_t w = 0; w < kWorkers; ++w) {
+            threads_.emplace_back(&TokenizerPool::worker_loop, this, w);
+        }
+    }
+
+    ~TokenizerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto& t : threads_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void worker_loop(size_t widx) {
+        uint64_t seen_gen = 0;
+        auto& buf = worker_bufs_[widx];
+        while (true) {
+            const void* ctx = nullptr;
+            EncodeRangeFn fn = nullptr;
+            size_t n_spans = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen_gen; });
+                if (stop_) break;
+                seen_gen = gen_;
+                ctx = cur_ctx_;
+                fn = cur_fn_;
+                n_spans = cur_n_spans_;
+            }
+
+            if (buf.capacity() > 262144) {
+                std::vector<int32_t>().swap(buf);
+            } else {
+                buf.clear();
+            }
+            if (ctx && fn && n_spans > 0) {
+                const size_t shard = widx + 1;
+                const size_t begin = (n_spans * shard) / kTotalShards;
+                const size_t end = (n_spans * (shard + 1)) / kTotalShards;
+                if (end > begin) {
+                    const size_t est = (end - begin) + ((end - begin) >> 2);
+                    if (buf.capacity() < est) buf.reserve(est);
+                    fn(ctx, begin, end, buf);
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ++done_workers_;
+                if (done_workers_ == kWorkers) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+        std::vector<int32_t>().swap(buf);
+    }
+
+    std::mutex dispatch_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    bool stop_ = false;
+    uint64_t gen_ = 0;
+    size_t done_workers_ = 0;
+    const void* cur_ctx_ = nullptr;
+    EncodeRangeFn cur_fn_ = nullptr;
+    size_t cur_n_spans_ = 0;
+    std::array<std::vector<int32_t>, kWorkers> worker_bufs_;
+    std::vector<std::thread> threads_;
+};
+
+}  // namespace
+
 void Qwen4Tokenizer::encode_ordinary_into(std::string_view text, std::vector<int32_t>& out) const {
     if (text.empty()) return;
 
@@ -693,33 +832,23 @@ void Qwen4Tokenizer::encode_ordinary_into(std::string_view text, std::vector<int
     if (spans.empty()) return;
 
     const size_t n_spans = spans.size();
-#ifdef _OPENMP
-    if (n_spans >= 2048) {
-        int n_threads = std::min(omp_get_max_threads(), 12);
-        if (n_threads > 1) {
-            std::vector<std::vector<int32_t>> local(static_cast<size_t>(n_threads));
-            #pragma omp parallel num_threads(n_threads)
-            {
-                int tid = omp_get_thread_num();
-                size_t begin = (n_spans * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
-                size_t end = (n_spans * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
-                auto& buf = local[static_cast<size_t>(tid)];
-                buf.reserve((end - begin) * 2);
-                for (size_t i = begin; i < end; ++i) {
-                    const auto [a, b] = spans[i];
-                    bpe_encode_piece(text.data() + a, b - a, buf);
-                }
+    if (n_spans >= 4096) {
+        struct Ctx {
+            const Qwen4Tokenizer* tok;
+            const char* data;
+            const std::vector<std::pair<uint32_t, uint32_t>>* spans;
+        } ctx{this, text.data(), &spans};
+        auto range_fn = [](const void* raw, size_t begin, size_t end, std::vector<int32_t>& buf) {
+            const auto* c = static_cast<const Ctx*>(raw);
+            for (size_t i = begin; i < end; ++i) {
+                const auto [a, b] = (*c->spans)[i];
+                c->tok->bpe_encode_piece(c->data + a, b - a, buf);
             }
-            size_t add = 0;
-            for (const auto& v : local) add += v.size();
-            out.reserve(out.size() + add);
-            for (const auto& v : local) {
-                out.insert(out.end(), v.begin(), v.end());
-            }
+        };
+        if (TokenizerPool::instance().try_encode_parallel(&ctx, range_fn, n_spans, out)) {
             return;
         }
     }
-#endif
 
     out.reserve(out.size() + n_spans + (n_spans >> 2));
     for (const auto& [a, b] : spans) {

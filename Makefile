@@ -7,8 +7,9 @@ endif
 CXX      ?= g++
 GENCODE  := -gencode arch=compute_110a,code=sm_110a
 LINEINFO ?=
-CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread -ffile-prefix-map=$(CURDIR)=.
+CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread -DCPPHTTPLIB_USE_POLL -DCPPHTTPLIB_LISTEN_BACKLOG=128 -ffile-prefix-map=$(CURDIR)=.
 NVFLAGS  := -ccbin $(CXX) -O3 -std=c++20 $(GENCODE) --use_fast_math $(LINEINFO) \
+            -DCPPHTTPLIB_USE_POLL -DCPPHTTPLIB_LISTEN_BACKLOG=128 \
             -Xcompiler "-O3 -pthread -fopenmp -Wall -Wno-unused-parameter -Wno-sign-compare -ffile-prefix-map=$(CURDIR)=." \
             -Xptxas -v
 
@@ -135,7 +136,7 @@ test-muse: muse-dirs $(MUSE_DIR)/tokenizer.cpp $(MUSE_DIR)/chat_template.hpp $(M
 
 # Host-only ASan+UBSan HTTP Security & Zero-Jitter WebUI regression suite (runs on Mac or Thor without CUDA)
 test-security: dirs $(HTTP_HDRS) $(SRC_DIR)/http/tokenizer.cpp $(SRC_DIR)/http/qwen4_chat.cpp $(SRC_DIR)/http/vision_prep.cpp $(SRC_DIR)/http/metrics_store.cpp $(SRC_DIR)/http/http_server.cpp tests/test_security_and_webui.cpp
-	$(CXX) -O1 -g -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread -fsanitize=address,undefined \
+	$(CXX) -O1 -g -std=c++20 -Wall -Wextra -Wno-unused-parameter -pthread -DCPPHTTPLIB_USE_POLL -DCPPHTTPLIB_LISTEN_BACKLOG=128 -fsanitize=address,undefined \
 		-I$(SRC_DIR) -Ithird_party \
 		$(SRC_DIR)/http/tokenizer.cpp $(SRC_DIR)/http/qwen4_chat.cpp $(SRC_DIR)/http/vision_prep.cpp \
 		$(SRC_DIR)/http/metrics_store.cpp $(SRC_DIR)/http/http_server.cpp tests/test_security_and_webui.cpp \

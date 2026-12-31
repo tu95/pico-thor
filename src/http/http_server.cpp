@@ -657,9 +657,11 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
 
     ojson body;
     try {
-        body = ojson::parse(req.body);
+        body = pico_sec::parse_json_safe(req.body);
+        std::string().swap(const_cast<std::string&>(req.body));
         if (!body.is_object()) throw std::invalid_argument("request body must be a JSON object");
     } catch (const std::exception& e) {
+        std::string().swap(const_cast<std::string&>(req.body));
         self.metrics_.record_non_inference_error("/v1/chat/completions", "invalid_json");
         send_openai_error(res, 400, std::string("Invalid JSON: ") + e.what());
         return;
@@ -721,6 +723,7 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
     GenRequest gr = build_gen_request(self, body, "openai", "/v1/chat/completions",
                                       std::move(rp.prompt_ids), std::move(rp.images),
                                       4096, "max_completion_tokens", "max_tokens");
+    body = ojson();  // Release parsed request JSON tree before long generation / SSE stream
     const std::string cid = "chatcmpl-" + random_hex(16);
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
     auto gen_stream = std::make_shared<GenStream>();
@@ -834,10 +837,11 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-Accel-Buffering", "no");
 
+    auto finalized = std::make_shared<std::atomic<bool>>(false);
     res.set_chunked_content_provider(
         "text/event-stream; charset=utf-8",
         [&self, gen_stream, tracker, mon_id, cid, created, model_name, prompt_len, n_imgs,
-         starts_in_think, stop_strs, include_usage](size_t, httplib::DataSink& sink) -> bool {
+         starts_in_think, stop_strs, include_usage, finalized](size_t, httplib::DataSink& sink) -> bool {
             bool in_think = starts_in_think;
             bool in_tool = false;
             bool sent_role = false;
@@ -845,6 +849,7 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
             bool hit_stop_str = false;
             bool client_dead = false;
             int tool_call_index = 0;
+            int32_t streamed_toks = 0;
             int32_t reasoning_toks = 0;
             std::vector<int32_t> tool_ids;
             IncrementalUTF8Decoder utf8;
@@ -906,6 +911,7 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
                 if (r == GenStream::PopResult::END) break;
 
                 tracker->on_token();
+                ++streamed_toks;
                 if (tid == TOK_THINK_O) {
                     in_think = true;
                     self.metrics_.set_live_phase("thinking");
@@ -987,16 +993,28 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
                 }
             }
 
-            // Drain engine completion stats if we stopped early due to stop string
-            if (hit_stop_str && end_stats.prompt_tokens == 0) {
-                int32_t dummy = 0;
-                while (gen_stream->pop(dummy, end_stats, 2000) == GenStream::PopResult::TOKEN) {}
+            // Drain authoritative engine completion stats if we stopped early due to stop string
+            if (hit_stop_str) {
+                GenEndStats drained;
+                if (gen_stream->wait_finish(drained, 2000)) {
+                    end_stats = std::move(drained);
+                }
+                if (end_stats.prompt_tokens <= 0) end_stats.prompt_tokens = prompt_len;
+                if (end_stats.completion_tokens <= 0) end_stats.completion_tokens = streamed_toks;
+                if (end_stats.cached_tokens <= 0) {
+                    auto lp = gen_stream->live_prefill();
+                    if (lp.ready) {
+                        end_stats.cached_tokens = lp.cached_tokens;
+                        if (end_stats.prefill_ms <= 0.0) end_stats.prefill_ms = lp.prefill_ms;
+                    }
+                }
             }
 
             self.metrics_.set_live_phase("");
             tracker->on_engine_finish();
 
             if (client_dead) {
+                finalized->store(true, std::memory_order_release);
                 tracker->record_cancelled();
                 self.metrics_.monitor_finish(mon_id, 499, {}, {}, "client_disconnected");
                 self.metrics_.log("srv", "info",
@@ -1030,7 +1048,7 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
             send_delta(ojson::object(), fin);
 
             const int32_t p_toks = end_stats.prompt_tokens > 0 ? end_stats.prompt_tokens : prompt_len;
-            const int32_t c_toks = end_stats.completion_tokens;
+            const int32_t c_toks = end_stats.completion_tokens > 0 ? end_stats.completion_tokens : streamed_toks;
             const int32_t cached_toks = end_stats.cached_tokens;
             ojson usage = ojson{
                 {"prompt_tokens", p_toks},
@@ -1056,11 +1074,20 @@ void PicoHttpServer::Impl::handle_openai_chat(PicoHttpServer& self, const httpli
             sse_write(sink, "data: [DONE]\n\n");
             sink.done();
 
+            finalized->store(true, std::memory_order_release);
             self.metrics_.monitor_finish(mon_id, 200, usage, timings);
             tracker->record_complete(end_stats, prompt_len, fin, mon_id);
             self.metrics_.log("srv", "info",
                               format_req_log("/v1/chat/completions", true, end_stats, prompt_len, n_imgs, fin, tracker->elapsed_sec()));
             return true;
+        },
+        [&self, gen_stream, tracker, mon_id, finalized](bool) {
+            if (!finalized->exchange(true, std::memory_order_acq_rel)) {
+                gen_stream->cancel();
+                self.metrics_.set_live_phase("");
+                tracker->record_cancelled();
+                self.metrics_.monitor_finish(mon_id, 499, {}, {}, "client_disconnected");
+            }
         });
 }
 
@@ -1074,9 +1101,11 @@ void PicoHttpServer::Impl::handle_openai_completions(PicoHttpServer& self, const
 
     ojson body;
     try {
-        body = ojson::parse(req.body);
+        body = pico_sec::parse_json_safe(req.body);
+        std::string().swap(const_cast<std::string&>(req.body));
         if (!body.is_object()) throw std::invalid_argument("request body must be a JSON object");
     } catch (const std::exception& e) {
+        std::string().swap(const_cast<std::string&>(req.body));
         self.metrics_.record_non_inference_error("/v1/completions", "invalid_json");
         send_openai_error(res, 400, std::string("Invalid JSON: ") + e.what());
         return;
@@ -1137,6 +1166,7 @@ void PicoHttpServer::Impl::handle_openai_completions(PicoHttpServer& self, const
 
     GenRequest gr = build_gen_request(self, body, "openai", "/v1/completions",
                                       std::move(prompt_ids), {}, 256, "max_tokens", nullptr);
+    body = ojson();
     const std::string cid = "cmpl-" + random_hex(16);
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
     auto gen_stream = std::make_shared<GenStream>();
@@ -1194,14 +1224,16 @@ void PicoHttpServer::Impl::handle_openai_completions(PicoHttpServer& self, const
     add_cors_headers(res);
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-Accel-Buffering", "no");
+    auto finalized = std::make_shared<std::atomic<bool>>(false);
     res.set_chunked_content_provider(
         "text/event-stream; charset=utf-8",
         [&self, gen_stream, tracker, mon_id, cid, created, model_name, prompt_len, echo,
-         prompt_text, stop_strs, include_usage](size_t, httplib::DataSink& sink) -> bool {
+         prompt_text, stop_strs, include_usage, finalized](size_t, httplib::DataSink& sink) -> bool {
             IncrementalUTF8Decoder utf8;
             StopStringFilter stop_filter(stop_strs);
             GenEndStats end_stats;
             bool client_dead = false, hit_stop = false;
+            int32_t streamed_toks = 0;
 
             auto send_chunk = [&](const std::string& text, const ojson& fin) -> bool {
                 ojson c = ojson{
@@ -1232,6 +1264,7 @@ void PicoHttpServer::Impl::handle_openai_completions(PicoHttpServer& self, const
                 }
                 if (r == GenStream::PopResult::END) break;
                 tracker->on_token();
+                ++streamed_toks;
                 std::string piece = utf8.feed(self.tok_.decode_token_bytes(tid));
                 if (!piece.empty()) {
                     std::string emit, matched;
@@ -1247,12 +1280,24 @@ void PicoHttpServer::Impl::handle_openai_completions(PicoHttpServer& self, const
                     }
                 }
             }
-            if (hit_stop && end_stats.prompt_tokens == 0) {
-                int32_t dummy = 0;
-                while (gen_stream->pop(dummy, end_stats, 2000) == GenStream::PopResult::TOKEN) {}
+            if (hit_stop) {
+                GenEndStats drained;
+                if (gen_stream->wait_finish(drained, 2000)) {
+                    end_stats = std::move(drained);
+                }
+                if (end_stats.prompt_tokens <= 0) end_stats.prompt_tokens = prompt_len;
+                if (end_stats.completion_tokens <= 0) end_stats.completion_tokens = streamed_toks;
+                if (end_stats.cached_tokens <= 0) {
+                    auto lp = gen_stream->live_prefill();
+                    if (lp.ready) {
+                        end_stats.cached_tokens = lp.cached_tokens;
+                        if (end_stats.prefill_ms <= 0.0) end_stats.prefill_ms = lp.prefill_ms;
+                    }
+                }
             }
             tracker->on_engine_finish();
             if (client_dead) {
+                finalized->store(true, std::memory_order_release);
                 tracker->record_cancelled();
                 self.metrics_.monitor_finish(mon_id, 499, {}, {}, "client_disconnected");
                 return false;
@@ -1264,10 +1309,11 @@ void PicoHttpServer::Impl::handle_openai_completions(PicoHttpServer& self, const
             std::string fin = hit_stop ? "stop" : (end_stats.finish_reason.empty() ? "stop" : end_stats.finish_reason);
             send_chunk("", fin);
             int32_t p_toks = end_stats.prompt_tokens > 0 ? end_stats.prompt_tokens : prompt_len;
+            int32_t c_toks = end_stats.completion_tokens > 0 ? end_stats.completion_tokens : streamed_toks;
             ojson usage = ojson{
                 {"prompt_tokens", p_toks},
-                {"completion_tokens", end_stats.completion_tokens},
-                {"total_tokens", p_toks + end_stats.completion_tokens},
+                {"completion_tokens", c_toks},
+                {"total_tokens", p_toks + c_toks},
                 {"prompt_tokens_details", ojson{{"cached_tokens", end_stats.cached_tokens}}},
             };
             ojson timings = build_timings_json(end_stats);
@@ -1278,9 +1324,17 @@ void PicoHttpServer::Impl::handle_openai_completions(PicoHttpServer& self, const
             }
             sse_write(sink, "data: [DONE]\n\n");
             sink.done();
+            finalized->store(true, std::memory_order_release);
             self.metrics_.monitor_finish(mon_id, 200, usage, timings);
             tracker->record_complete(end_stats, prompt_len, fin, mon_id);
             return true;
+        },
+        [&self, gen_stream, tracker, mon_id, finalized](bool) {
+            if (!finalized->exchange(true, std::memory_order_acq_rel)) {
+                gen_stream->cancel();
+                tracker->record_cancelled();
+                self.metrics_.monitor_finish(mon_id, 499, {}, {}, "client_disconnected");
+            }
         });
 }
 
@@ -1294,9 +1348,11 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
 
     ojson body;
     try {
-        body = ojson::parse(req.body);
+        body = pico_sec::parse_json_safe(req.body);
+        std::string().swap(const_cast<std::string&>(req.body));
         if (!body.is_object()) throw std::invalid_argument("request body must be a JSON object");
     } catch (const std::exception& e) {
+        std::string().swap(const_cast<std::string&>(req.body));
         self.metrics_.record_non_inference_error("/v1/messages", "invalid_json");
         send_anthropic_error(res, 400, std::string("Invalid JSON: ") + e.what());
         return;
@@ -1373,6 +1429,7 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
     GenRequest gr = build_gen_request(self, body, "anthropic", "/v1/messages",
                                       std::move(rp.prompt_ids), std::move(rp.images),
                                       4096, "max_tokens", nullptr);
+    body = ojson();
     const std::string mid = "msg_" + random_hex(16);
     auto gen_stream = std::make_shared<GenStream>();
     tracker->on_engine_start();
@@ -1478,12 +1535,14 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-Accel-Buffering", "no");
 
+    auto finalized = std::make_shared<std::atomic<bool>>(false);
     res.set_chunked_content_provider(
         "text/event-stream; charset=utf-8",
         [&self, gen_stream, tracker, mon_id, mid, model_name, prompt_len, n_imgs,
-         starts_in_think, stop_seqs](size_t, httplib::DataSink& sink) -> bool {
+         starts_in_think, stop_seqs, finalized](size_t, httplib::DataSink& sink) -> bool {
             bool client_dead = false;
             bool hit_stop_seq = false;
+            int32_t streamed_toks = 0;
             std::string matched_stop;
 
             auto send_ev = [&](const char* name, const ojson& data) -> bool {
@@ -1514,6 +1573,7 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
                         }},
                     }},
                 })) {
+                finalized->store(true, std::memory_order_release);
                 tracker->record_cancelled();
                 self.metrics_.monitor_finish(mon_id, 499, {}, {}, "client_disconnected");
                 return false;
@@ -1591,6 +1651,7 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
                 if (r == GenStream::PopResult::END) break;
 
                 tracker->on_token();
+                ++streamed_toks;
                 if (tid == TOK_THINK_O) {
                     in_think = true;
                     self.metrics_.set_live_phase("thinking");
@@ -1701,15 +1762,27 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
                 }
             }
 
-            if (hit_stop_seq && end_stats.prompt_tokens == 0) {
-                int32_t dummy = 0;
-                while (gen_stream->pop(dummy, end_stats, 2000) == GenStream::PopResult::TOKEN) {}
+            if (hit_stop_seq) {
+                GenEndStats drained;
+                if (gen_stream->wait_finish(drained, 2000)) {
+                    end_stats = std::move(drained);
+                }
+                if (end_stats.prompt_tokens <= 0) end_stats.prompt_tokens = prompt_len;
+                if (end_stats.completion_tokens <= 0) end_stats.completion_tokens = streamed_toks;
+                if (end_stats.cached_tokens <= 0) {
+                    auto lp = gen_stream->live_prefill();
+                    if (lp.ready) {
+                        end_stats.cached_tokens = lp.cached_tokens;
+                        if (end_stats.prefill_ms <= 0.0) end_stats.prefill_ms = lp.prefill_ms;
+                    }
+                }
             }
 
             self.metrics_.set_live_phase("");
             tracker->on_engine_finish();
 
             if (client_dead) {
+                finalized->store(true, std::memory_order_release);
                 tracker->record_cancelled();
                 self.metrics_.monitor_finish(mon_id, 499, {}, {}, "client_disconnected");
                 self.metrics_.log("srv", "info",
@@ -1755,7 +1828,7 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
                 : (hit_stop_seq ? "stop_sequence"
                                 : (end_stats.finish_reason == "stop" ? "end_turn" : "max_tokens"));
             const int32_t p_toks = end_stats.prompt_tokens > 0 ? end_stats.prompt_tokens : prompt_len;
-            const int32_t c_toks = end_stats.completion_tokens;
+            const int32_t c_toks = end_stats.completion_tokens > 0 ? end_stats.completion_tokens : streamed_toks;
             const int32_t cached_toks = end_stats.cached_tokens;
             ojson usage = ojson{
                 {"input_tokens", std::max(0, p_toks - cached_toks)},
@@ -1776,11 +1849,20 @@ void PicoHttpServer::Impl::handle_anthropic_messages(PicoHttpServer& self, const
             send_ev("message_stop", ojson{{"type", "message_stop"}});
             sink.done();
 
+            finalized->store(true, std::memory_order_release);
             self.metrics_.monitor_finish(mon_id, 200, usage, timings);
             tracker->record_complete(end_stats, prompt_len, stop_reason, mon_id);
             self.metrics_.log("srv", "info",
                               format_req_log("/v1/messages", true, end_stats, prompt_len, n_imgs, stop_reason, tracker->elapsed_sec()));
             return true;
+        },
+        [&self, gen_stream, tracker, mon_id, finalized](bool) {
+            if (!finalized->exchange(true, std::memory_order_acq_rel)) {
+                gen_stream->cancel();
+                self.metrics_.set_live_phase("");
+                tracker->record_cancelled();
+                self.metrics_.monitor_finish(mon_id, 499, {}, {}, "client_disconnected");
+            }
         });
 }
 
@@ -1794,9 +1876,11 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
 
     ojson body;
     try {
-        body = ojson::parse(req.body);
+        body = pico_sec::parse_json_safe(req.body);
+        std::string().swap(const_cast<std::string&>(req.body));
         if (!body.is_object()) throw std::invalid_argument("request body must be a JSON object");
     } catch (const std::exception& e) {
+        std::string().swap(const_cast<std::string&>(req.body));
         self.metrics_.record_non_inference_error("/v1/responses", "invalid_json");
         send_openai_error(res, 400, std::string("Invalid JSON: ") + e.what());
         return;
@@ -1858,6 +1942,7 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
     GenRequest gr = build_gen_request(self, body, "openai", "/v1/responses",
                                       std::move(rp.prompt_ids), std::move(rp.images),
                                       4096, "max_output_tokens", "max_tokens");
+    body = ojson();
     const std::string resp_id = "resp_" + random_hex(16);
     const int64_t created_at = static_cast<int64_t>(std::time(nullptr));
     auto gen_stream = std::make_shared<GenStream>();
@@ -1975,12 +2060,14 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-Accel-Buffering", "no");
 
+    auto finalized = std::make_shared<std::atomic<bool>>(false);
     res.set_chunked_content_provider(
         "text/event-stream; charset=utf-8",
         [&self, gen_stream, tracker, mon_id, resp_id, created_at, model_name, prompt_len, n_imgs,
-         starts_in_think](size_t, httplib::DataSink& sink) -> bool {
+         starts_in_think, finalized](size_t, httplib::DataSink& sink) -> bool {
             bool client_dead = false;
             int seq = 0;
+            int32_t streamed_toks = 0;
 
             auto send_ev = [&](const char* ev_type, ojson data) -> bool {
                 data["type"] = ev_type;
@@ -2004,6 +2091,7 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
             };
             if (!send_ev("response.created", ojson{{"response", base_resp}}) ||
                 !send_ev("response.in_progress", ojson{{"response", base_resp}})) {
+                finalized->store(true, std::memory_order_release);
                 tracker->record_cancelled();
                 self.metrics_.monitor_finish(mon_id, 499, {}, {}, "client_disconnected");
                 return false;
@@ -2108,6 +2196,7 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
                 if (r == GenStream::PopResult::END) break;
 
                 tracker->on_token();
+                ++streamed_toks;
                 if (tid == TOK_THINK_O) { in_think = true; self.metrics_.set_live_phase("thinking"); continue; }
                 if (tid == TOK_THINK_C) {
                     if (!emit_piece(utf8.flush(), true)) break;
@@ -2176,6 +2265,7 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
             tracker->on_engine_finish();
 
             if (client_dead) {
+                finalized->store(true, std::memory_order_release);
                 tracker->record_cancelled();
                 self.metrics_.monitor_finish(mon_id, 499, {}, {}, "client_disconnected");
                 return false;
@@ -2187,7 +2277,7 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
 
             const std::string status = (end_stats.finish_reason == "length") ? "incomplete" : "completed";
             const int32_t p_toks = end_stats.prompt_tokens > 0 ? end_stats.prompt_tokens : prompt_len;
-            const int32_t c_toks = end_stats.completion_tokens;
+            const int32_t c_toks = end_stats.completion_tokens > 0 ? end_stats.completion_tokens : streamed_toks;
             ojson usage = ojson{
                 {"input_tokens", p_toks},
                 {"input_tokens_details", ojson{{"cached_tokens", end_stats.cached_tokens}}},
@@ -2212,11 +2302,20 @@ void PicoHttpServer::Impl::handle_openai_responses(PicoHttpServer& self, const h
             sink.done();
 
             std::string eff_fin = (had_fc && end_stats.finish_reason == "stop") ? "tool_calls" : end_stats.finish_reason;
+            finalized->store(true, std::memory_order_release);
             self.metrics_.monitor_finish(mon_id, 200, usage, timings);
             tracker->record_complete(end_stats, prompt_len, eff_fin, mon_id);
             self.metrics_.log("srv", "info",
                               format_req_log("/v1/responses", true, end_stats, prompt_len, n_imgs, status, tracker->elapsed_sec()));
             return true;
+        },
+        [&self, gen_stream, tracker, mon_id, finalized](bool) {
+            if (!finalized->exchange(true, std::memory_order_acq_rel)) {
+                gen_stream->cancel();
+                self.metrics_.set_live_phase("");
+                tracker->record_cancelled();
+                self.metrics_.monitor_finish(mon_id, 499, {}, {}, "client_disconnected");
+            }
         });
 }
 
@@ -2325,9 +2424,11 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
 
     ojson body;
     try {
-        body = req.body.empty() ? ojson::object() : ojson::parse(req.body);
+        body = req.body.empty() ? ojson::object() : pico_sec::parse_json_safe(req.body);
+        std::string().swap(const_cast<std::string&>(req.body));
         if (!body.is_object()) throw std::invalid_argument("request body must be a JSON object");
     } catch (const std::exception& e) {
+        std::string().swap(const_cast<std::string&>(req.body));
         pico_sec::send_sec_error(res, 400, std::string("Invalid JSON: ") + e.what(),
                                  self.cfg_.cors_allow_origin);
         return;
@@ -3554,6 +3655,9 @@ void PicoHttpServer::Impl::handle_api_bench(PicoHttpServer& self, const httplib:
             sink.done();
             lease->release();
             return true;
+        },
+        [lease](bool) {
+            lease->release();
         });
 }
 
@@ -3567,8 +3671,60 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     svr.set_keep_alive_max_count(100);
     svr.new_task_queue = [&self]() {
         int threads = std::max(16, self.cfg_.max_slots * 4 + 12);
-        return new httplib::ThreadPool(static_cast<size_t>(threads));
+        return new httplib::ThreadPool(static_cast<size_t>(threads), 256);
     };
+
+    // Early pre-routing guard (runs BEFORE httplib allocates/reads req.body):
+    // 1) Enforces per-route Content-Length caps immediately with 413 + Connection: close.
+    // 2) Enforces API-key auth on non-public body-bearing requests (POST/PUT/PATCH) before
+    //    accepting up to 64 MiB of chunked or streaming request payload.
+    // Preserves public GET/HEAD (/health, /api/health, WebUI static assets, 404s), OPTIONS,
+    // /v1/models auth semantics, and /api/event_logging/batch.
+    svr.set_pre_routing_handler([this, &self](const httplib::Request& req, httplib::Response& res) {
+        if (req.method == "OPTIONS") {
+            return httplib::Server::HandlerResponse::Unhandled;
+        }
+        const bool may_have_body = (req.method == "POST" || req.method == "PUT" || req.method == "PATCH");
+        if (may_have_body) {
+            size_t route_cap = pico_sec::configured_max_body_bytes();
+            if (req.path.rfind("/api/admin/", 0) == 0 || req.path == "/flush_cache") {
+                route_cap = pico_sec::kMaxAdminBodyBytes;
+            } else if (req.path == "/api/monitor/clear" || req.path == "/api/pricing" ||
+                       req.path == "/api/totals-reset" || req.path == "/api/bench" ||
+                       req.path == "/api/event_logging/batch") {
+                route_cap = pico_sec::kMaxControlBodyBytes;
+            }
+            const bool is_anth = (req.path == "/v1/messages" || req.path == "/messages" ||
+                                  req.path == "/v1/messages/count_tokens" || req.path == "/messages/count_tokens");
+            const bool is_agent = pico_sec::is_agent_cors_route(req.path);
+
+            if (req.has_header("Content-Length")) {
+                uint64_t cl = req.get_header_value_u64("Content-Length", 0, 0);
+                if (cl > route_cap) {
+                    res.set_header("Connection", "close");
+                    if (is_anth) {
+                        send_anthropic_error(res, 413, "Request payload exceeds route limit", "invalid_request_error");
+                    } else if (is_agent) {
+                        send_openai_error(res, 413, "Request payload exceeds route limit",
+                                          "invalid_request_error", "payload_too_large");
+                    } else {
+                        pico_sec::send_sec_error(res, 413, "Request payload exceeds route limit",
+                                                 self.cfg_.cors_allow_origin,
+                                                 "invalid_request_error", "payload_too_large");
+                    }
+                    return httplib::Server::HandlerResponse::Handled;
+                }
+            }
+
+            if (req.path != "/api/event_logging/batch") {
+                if (!check_auth(self, req, res, is_anth, is_agent)) {
+                    res.set_header("Connection", "close");
+                    return httplib::Server::HandlerResponse::Handled;
+                }
+            }
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
 
     const int eff_max_sse = std::clamp(self.cfg_.max_sse_clients > 0
                                            ? self.cfg_.max_sse_clients
@@ -3722,7 +3878,8 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     svr.Post("/tokenize", [this, &self](const httplib::Request& req, httplib::Response& res) {
         if (!check_auth(self, req, res, false, true)) return;
         try {
-            ojson body = ojson::parse(req.body);
+            ojson body = pico_sec::parse_json_safe(req.body);
+            std::string().swap(const_cast<std::string&>(req.body));
             std::vector<int32_t> ids;
             if (body.contains("messages") && body["messages"].is_array()) {
                 ojson tools = body.contains("tools") ? body["tools"] : ojson();
@@ -3749,7 +3906,8 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     svr.Post("/detokenize", [this, &self](const httplib::Request& req, httplib::Response& res) {
         if (!check_auth(self, req, res, false, true)) return;
         try {
-            ojson body = ojson::parse(req.body);
+            ojson body = pico_sec::parse_json_safe(req.body);
+            std::string().swap(const_cast<std::string&>(req.body));
             const ojson* arr = nullptr;
             if (body.contains("tokens") && body["tokens"].is_array()) arr = &body["tokens"];
             else if (body.contains("token_ids") && body["token_ids"].is_array()) arr = &body["token_ids"];
@@ -3851,6 +4009,9 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
                 }
                 sink.done();
                 return true;
+            },
+            [lease](bool) mutable {
+                lease.reset();
             });
     });
 
@@ -3901,6 +4062,9 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
                 }
                 sink.done();
                 return true;
+            },
+            [lease](bool) mutable {
+                lease.reset();
             });
     });
 
@@ -3926,7 +4090,7 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     svr.Post("/api/pricing", [this, &self](const httplib::Request& req, httplib::Response& res) {
         if (!pico_sec::check_control_post(key_mgr_, req, res, self.cfg_.cors_allow_origin)) return;
         try {
-            ojson body = ojson::parse(req.body);
+            ojson body = pico_sec::parse_json_safe(req.body);
             if (!body.is_object()) throw std::invalid_argument("body must be a JSON object");
             auto read_num = [&](const char* k, double def) -> double {
                 auto it = body.find(k);
@@ -3985,7 +4149,7 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     svr.Post("/api/admin/api-key", [this, &self](const httplib::Request& req, httplib::Response& res) {
         if (!pico_sec::check_admin_req(key_mgr_, req, res, self.cfg_.cors_allow_origin, true)) return;
         try {
-            ojson body = ojson::parse(req.body);
+            ojson body = pico_sec::parse_json_safe(req.body);
             if (!body.is_object()) throw std::invalid_argument("body must be a JSON object");
             std::string next_key;
             if (body.value("action", "") == "rotate") {
@@ -4063,7 +4227,8 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     auto handle_anth_count = [this, &self](const httplib::Request& req, httplib::Response& res) {
         if (!check_auth(self, req, res, true, true)) return;
         try {
-            ojson body = ojson::parse(req.body);
+            ojson body = pico_sec::parse_json_safe(req.body);
+            std::string().swap(const_cast<std::string&>(req.body));
             auto [msgs, tools] = anthropic_to_openai_messages(body);
             int32_t n = count_chat_tokens(self, msgs, tools, body);
             self.metrics_.record_token_count_request("/v1/messages/count_tokens");
@@ -4086,7 +4251,8 @@ void PicoHttpServer::Impl::setup_routes(PicoHttpServer& self) {
     auto handle_resp_count = [this, &self](const httplib::Request& req, httplib::Response& res) {
         if (!check_auth(self, req, res, false, true)) return;
         try {
-            ojson body = ojson::parse(req.body);
+            ojson body = pico_sec::parse_json_safe(req.body);
+            std::string().swap(const_cast<std::string&>(req.body));
             auto [msgs, tools] = responses_input_to_openai_messages(body);
             int32_t n = count_chat_tokens(self, msgs, tools, body);
             self.metrics_.record_token_count_request("/v1/responses/input_tokens");
@@ -4194,6 +4360,7 @@ int PicoHttpServer::start_async() {
 }
 
 void PicoHttpServer::stop() {
+    std::lock_guard<std::mutex> lk(stop_mu_);
     stopping_.store(true, std::memory_order_release);
     if (impl_) {
         impl_->svr.stop();

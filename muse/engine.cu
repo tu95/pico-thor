@@ -173,6 +173,32 @@ void MuseEngine::reset_prefix_cache() {
     run_exclusive([this] { reset_prefix_cache_locked(); });
 }
 
+void MuseEngine::cancel_all() {
+    {
+        std::lock_guard<std::mutex> lk(sched_mu_);
+        for (int s = 0; s < max_slots_; ++s) {
+            if (slots_[s].req) slots_[s].req->cancelled.store(true, std::memory_order_release);
+        }
+        for (auto& qr : pending_queue_) {
+            if (qr) qr->cancelled.store(true, std::memory_order_release);
+        }
+    }
+    worker_cv_.notify_all();
+}
+
+void MuseEngine::wait_all_df_async() {
+    bool need_wait = false;
+    for (int s = 0; s < max_slots_; ++s) {
+        if (slots_[s].req && slots_[s].req->df_async_pend) {
+            slots_[s].req->df_async_pend = false;
+            need_wait = true;
+        }
+    }
+    if (need_wait) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_df_ready_, 0));
+    }
+}
+
 bool MuseEngine::init(const std::string& model_dir,
                       const std::string& draft_dir,
                       int max_context,
@@ -254,6 +280,7 @@ bool MuseEngine::init(const std::string& model_dir,
     d_samp_tmp_i_.alloc((size_t)kMaxBatchLogits * 64 * kMaxSampK * sizeof(int32_t));
 
     if (weights_.df.loaded) {
+        df_gemm_scratch_.alloc(8ull << 20);
         aux_concat_.alloc((size_t)kDfWindow * kDfNumTaps * kHidden * 2); aux_concat_.zero(stream_);
         df_ctx_proj_.alloc((size_t)kDfWindow * kHidden * 2);             df_ctx_proj_.zero(stream_);
         df_kv_tmp_.alloc((size_t)kDfWindow * 2 * kDfKVDim * 2);          df_kv_tmp_.zero(stream_);
@@ -867,11 +894,13 @@ void MuseEngine::df_ingest_ctx(int slot, int n_tok, int pos_start, cudaStream_t 
     if (!weights_.df.loaded || n_tok <= 0) return;
     if (!st) st = stream_;
     const bool alt_ws = (st != stream_);
+    void*  sc_ptr   = alt_ws ? df_gemm_scratch_.ptr   : gemm_scratch_.ptr;
+    size_t sc_bytes = alt_ws ? df_gemm_scratch_.bytes : gemm_scratch_.bytes;
     auto* ctx_p = df_ctx_proj_.as<__nv_bfloat16>();
     const __nv_bfloat16* aux_in = aux_concat_.as<__nv_bfloat16>() + (size_t)aux_src_row * kDfNumTaps * kHidden;
 
     nvfp4_linear(weights_.df.fc, aux_in, ctx_p, n_tok,
-                 gemm_scratch_.ptr, gemm_scratch_.bytes, false, st, /*allow_pad128=*/true, alt_ws);
+                 sc_ptr, sc_bytes, false, st, /*allow_pad128=*/true, alt_ws);
     rmsnorm_bf16(ctx_p, weights_.df.hidden_norm, ctx_p, n_tok, kHidden, kDfRmsEps, st);
 
     const size_t layer_stride = (size_t)kDfRingCap * kDfKVHeads * kDfHeadDim;
@@ -880,7 +909,7 @@ void MuseEngine::df_ingest_ctx(int slot, int n_tok, int pos_start, cudaStream_t 
     auto* kv_fused = df_kv_tmp_.as<__nv_bfloat16>();
     for (int l = 0; l < kDfLayers; ++l) {
         const auto& dl = weights_.df.layers[l];
-        nvfp4_linear(dl.kv_proj, ctx_p, kv_fused, n_tok, gemm_scratch_.ptr, gemm_scratch_.bytes, false, st, /*allow_pad128=*/true, alt_ws);
+        nvfp4_linear(dl.kv_proj, ctx_p, kv_fused, n_tok, sc_ptr, sc_bytes, false, st, /*allow_pad128=*/true, alt_ws);
         df_ctx_kv_store_fused(kv_fused, dl.k_norm,
                               s_df_k + (size_t)l * layer_stride,
                               s_df_v + (size_t)l * layer_stride,
@@ -1564,7 +1593,7 @@ MuseTelemetry MuseEngine::telemetry() const {
             tel.slots[static_cast<size_t>(s)] = std::move(ss);
             continue;
         }
-        const int stg = r->live_stage.load(std::memory_order_relaxed);
+        const int stg = r->live_stage.load(std::memory_order_acquire);
         ss.is_processing = (stg == 1 || stg == 2);
         ss.state         = (stg == 1) ? "prefill" : ((stg == 2) ? "decode" : "idle");
         ss.api           = r->params.api;
@@ -1698,10 +1727,7 @@ void MuseEngine::release_slot(int s, const std::string& reason) {
     auto& sl = slots_[s];
     if (!sl.req) return;
     auto r = sl.req;
-    if (r->df_async_pend) {
-        CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_df_ready_, 0));
-        r->df_async_pend = false;
-    }
+    wait_all_df_async();
     r->vis_buf.free();
     if (r->stage == ActiveReq::Stage::Prefill) {
         sl.cached_ids.clear();
@@ -1811,6 +1837,37 @@ void MuseEngine::admit_queued_requests() {
             }
         }
 
+        // 3) Encode images on GPU BEFORE mutating slot cache metadata so vision failure leaves slot clean!
+        if (!r->images.empty()) {
+            bool need_vis = false;
+            for (int i = prefix_hit; i < plen; ++i) {
+                if (r->prompt_ids[i] == kTokPatch) { need_vis = true; break; }
+            }
+            if (need_vis) {
+                wait_all_df_async();
+                auto tv0 = std::chrono::steady_clock::now();
+                std::string verr;
+                if (!vision_.encode(r->images, r->vis_buf, r->vis_total_tokens, stream_, verr,
+                                    mlp_gu_tmp_.ptr, mlp_gu_tmp_.bytes,
+                                    gemm_scratch_.ptr, gemm_scratch_.bytes)) {
+                    fprintf(stderr, "[MuseEngine] Vision encode error: %s\n", verr.c_str());
+                    r->vis_buf.free();
+                    r->slot = -1;
+                    r->stats.error_msg = verr;
+                    r->mark_done("error");
+                    continue;
+                }
+                r->stats.vision_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+                r->prompt_vis_row.assign(plen, -1);
+                int vcur = 0;
+                for (int i = 0; i < plen; ++i) {
+                    if (r->prompt_ids[i] == kTokPatch && vcur < r->vis_total_tokens) {
+                        r->prompt_vis_row[i] = vcur++;
+                    }
+                }
+            }
+        }
+
         if (prefix_hit == 0) {
             sl.df_cached_valid = use_df;
             sl.cached_ablate_alpha = eff_abl;
@@ -1833,34 +1890,7 @@ void MuseEngine::admit_queued_requests() {
         r->live_cached.store(prefix_hit, std::memory_order_relaxed);
         r->live_pf_done.store(prefix_hit, std::memory_order_relaxed);
         r->live_ctx.store(prefix_hit, std::memory_order_relaxed);
-        r->live_stage.store(1, std::memory_order_relaxed);
-
-        // 3) Encode images on GPU using pre-allocated arenas (0 per-request cudaMalloc/cudaFree!)
-        if (!r->images.empty()) {
-            bool need_vis = false;
-            for (int i = prefix_hit; i < plen; ++i) {
-                if (r->prompt_ids[i] == kTokPatch) { need_vis = true; break; }
-            }
-            if (need_vis) {
-                auto tv0 = std::chrono::steady_clock::now();
-                std::string verr;
-                if (!vision_.encode(r->images, r->vis_buf, r->vis_total_tokens, stream_, verr,
-                                    mlp_gu_tmp_.ptr, mlp_gu_tmp_.bytes,
-                                    gemm_scratch_.ptr, gemm_scratch_.bytes)) {
-                    fprintf(stderr, "[MuseEngine] Vision encode error: %s\n", verr.c_str());
-                    r->mark_done("error");
-                    continue;
-                }
-                r->stats.vision_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
-                r->prompt_vis_row.assign(plen, -1);
-                int vcur = 0;
-                for (int i = 0; i < plen; ++i) {
-                    if (r->prompt_ids[i] == kTokPatch && vcur < r->vis_total_tokens) {
-                        r->prompt_vis_row[i] = vcur++;
-                    }
-                }
-            }
-        }
+        r->live_stage.store(1, std::memory_order_release);
 
         r->stage = ActiveReq::Stage::Prefill;
         {
@@ -1879,6 +1909,9 @@ void MuseEngine::step_prefill(int s, bool decode_waiting) {
         return;
     }
 
+    // Wait for any in-flight async DFlash-2 ingestion on df_stream_ before overwriting shared aux_concat_/df_ctx_proj_
+    wait_all_df_async();
+
     const int plen  = (int)r->prompt_ids.size();
     const int off   = r->prefill_off;
     const int rem   = plen - off;
@@ -1888,9 +1921,13 @@ void MuseEngine::step_prefill(int s, bool decode_waiting) {
     const int df_keep_from = std::max(0, plen - kDfWindow);
     const bool need_df = r->use_df && (off + n > df_keep_from);
     const int aux_off  = need_df ? std::max(0, df_keep_from - off) : n;
+    bool df_weights_async_safe = (weights_.df.fc.fmt == WeightFormat::BF16 || weights_.df.fc.bf16_cache != nullptr);
+    for (int l = 0; l < kDfLayers && df_weights_async_safe; ++l) {
+        df_weights_async_safe = (weights_.df.layers[l].kv_proj.fmt == WeightFormat::BF16 ||
+                                 weights_.df.layers[l].kv_proj.bf16_cache != nullptr);
+    }
     const bool can_async_df = r->use_df && df_stream_ && !decode_waiting &&
-                              (weights_.df.fc.fmt == WeightFormat::BF16 || weights_.df.fc.bf16_cache != nullptr) &&
-                              (weights_.df.layers[0].kv_proj.fmt == WeightFormat::BF16 || weights_.df.layers[0].kv_proj.bf16_cache != nullptr);
+                              df_weights_async_safe && (df_gemm_scratch_.ptr != nullptr);
     const bool overlap_df = is_last && need_df && can_async_df && (n <= 64);
 
     const __nv_bfloat16* d_vis = nullptr;
@@ -1969,7 +2006,7 @@ void MuseEngine::step_prefill(int s, bool decode_waiting) {
     }
     r->stage  = ActiveReq::Stage::Decode;
     r->t_dec0 = std::chrono::steady_clock::now();
-    r->live_stage.store(2, std::memory_order_relaxed);
+    r->live_stage.store(2, std::memory_order_release);
     if (r->use_df && use_ddtree_ && tree_use_suffix_) {
         sl.suffix_idx.init_from_prompt(r->prompt_ids.data(), plen);
         sl.suffix_idx.append(&cur_tok, 1);
@@ -1983,10 +2020,7 @@ void MuseEngine::step_decode_solo(int s) {
     auto  r  = sl.req;
     if (!r || r->stage != ActiveReq::Stage::Decode) return;
     if (r->cancelled.load(std::memory_order_relaxed)) { release_slot(s, "cancelled"); return; }
-    if (r->df_async_pend) {
-        CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_df_ready_, 0));
-        r->df_async_pend = false;
-    }
+    wait_all_df_async();
 
     if (r->stats.completion_tokens >= r->params.max_tokens || r->cur_pos + 1 >= max_ctx_) {
         release_slot(s, "length");
@@ -2269,15 +2303,12 @@ void MuseEngine::step_decode_solo(int s) {
 }
 
 void MuseEngine::step_decode_batched(const std::vector<int>& decode_slots) {
+    wait_all_df_async();
     std::vector<int> df_batch, bare_batch;
     for (int s : decode_slots) {
         auto r = slots_[s].req;
         if (!r || r->stage != ActiveReq::Stage::Decode) continue;
         if (r->cancelled.load(std::memory_order_relaxed)) { release_slot(s, "cancelled"); continue; }
-        if (r->df_async_pend) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_df_ready_, 0));
-            r->df_async_pend = false;
-        }
         if (r->stats.completion_tokens >= r->params.max_tokens || r->cur_pos + 1 >= max_ctx_) {
             release_slot(s, "length");
             continue;
@@ -2285,6 +2316,24 @@ void MuseEngine::step_decode_batched(const std::vector<int>& decode_slots) {
         if (r->use_df && r->cur_pos + 34 < max_ctx_) df_batch.push_back(s);
         else bare_batch.push_back(s);
     }
+
+    // Group active slots by identical effective ablate_alpha so per-request subspace projection is never cross-contaminated
+    auto group_by_ablate = [&](const std::vector<int>& in_slots) -> std::vector<std::vector<int>> {
+        std::vector<std::vector<int>> groups;
+        for (int s : in_slots) {
+            const float a = slots_[s].req->eff_abl;
+            bool placed = false;
+            for (auto& g : groups) {
+                if (std::fabs(slots_[g[0]].req->eff_abl - a) <= 1e-6f) {
+                    g.push_back(s);
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) groups.push_back({s});
+        }
+        return groups;
+    };
 
     auto update_slot_live = [&](int s) {
         auto& sl = slots_[s];
@@ -2299,18 +2348,18 @@ void MuseEngine::step_decode_batched(const std::vector<int>& decode_slots) {
             std::chrono::steady_clock::now() - r->t_dec0).count(), std::memory_order_relaxed);
     };
 
-    // 1) Batched Bare Decode (M = B_bare <= kMaxSlots)
-    if (!bare_batch.empty()) {
-        const int B = (int)bare_batch.size();
+    // 1) Batched Bare Decode (grouped by eff_abl, M = B_bare <= kMaxSlots)
+    for (const auto& bare_grp : group_by_ablate(bare_batch)) {
+        const int B = (int)bare_grp.size();
         int     b_slots[kMaxSlots], b_pos[kMaxSlots];
         int32_t b_ids[kMaxSlots];
         bool    all_greedy = true;
         bool    all_gpu_k  = true;
         int     max_k      = 1;
-        float   eff_abl = slots_[bare_batch[0]].req->eff_abl;
+        float   eff_abl = slots_[bare_grp[0]].req->eff_abl;
         for (int b = 0; b < B; ++b) {
-            auto r = slots_[bare_batch[b]].req;
-            b_slots[b] = bare_batch[b];
+            auto r = slots_[bare_grp[b]].req;
+            b_slots[b] = bare_grp[b];
             b_pos[b]   = r->cur_pos;
             b_ids[b]   = r->cur_tok;
             all_greedy &= r->greedy;
@@ -2360,38 +2409,39 @@ void MuseEngine::step_decode_batched(const std::vector<int>& decode_slots) {
         }
     }
 
-    // 2) Batched DFlash-2 Speculative Decode (up to 4 slots x 16 or 2 slots x 32 = 64 tokens per pass!)
-    if (df_batch.size() == 1) {
-        step_decode_solo(df_batch[0]);
-        return;
-    }
-    for (size_t off = 0; off < df_batch.size(); off += 4) {
-        const int B = (int)std::min<size_t>(4, df_batch.size() - off);
-        if (B == 1) { step_decode_solo(df_batch[off]); break; }
-
-        int     b_slots[4], b_pos[4];
-        int32_t b_anchors[4];
-        bool    b_greedys[4];
-        float   b_temps[4];
-        bool    all_greedy = true;
-        bool    all_gpu_k  = true;
-        int     max_k      = 1;
-        float   eff_abl    = slots_[df_batch[off]].req->eff_abl;
-
-        for (int b = 0; b < B; ++b) {
-            int s = df_batch[off + b];
-            auto r = slots_[s].req;
-            b_slots[b]   = s;
-            b_pos[b]     = r->cur_pos;
-            b_anchors[b] = r->cur_tok;
-            b_greedys[b] = r->greedy;
-            b_temps[b]   = r->params.temperature;
-            all_greedy  &= r->greedy;
-            if (!r->greedy) {
-                if (can_gpu_topk(r->params.top_k)) max_k = std::max(max_k, eff_top_k(r->params.top_k));
-                else all_gpu_k = false;
-            }
+    // 2) Batched DFlash-2 Speculative Decode (grouped by eff_abl, up to 4 slots x 16 or 2 slots x 32 = 64 tokens per pass!)
+    for (const auto& df_grp : group_by_ablate(df_batch)) {
+        if (df_grp.size() == 1) {
+            step_decode_solo(df_grp[0]);
+            continue;
         }
+        for (size_t off = 0; off < df_grp.size(); off += 4) {
+            const int B = (int)std::min<size_t>(4, df_grp.size() - off);
+            if (B == 1) { step_decode_solo(df_grp[off]); break; }
+
+            int     b_slots[4], b_pos[4];
+            int32_t b_anchors[4];
+            bool    b_greedys[4];
+            float   b_temps[4];
+            bool    all_greedy = true;
+            bool    all_gpu_k  = true;
+            int     max_k      = 1;
+            float   eff_abl    = slots_[df_grp[off]].req->eff_abl;
+
+            for (int b = 0; b < B; ++b) {
+                int s = df_grp[off + b];
+                auto r = slots_[s].req;
+                b_slots[b]   = s;
+                b_pos[b]     = r->cur_pos;
+                b_anchors[b] = r->cur_tok;
+                b_greedys[b] = r->greedy;
+                b_temps[b]   = r->params.temperature;
+                all_greedy  &= r->greedy;
+                if (!r->greedy) {
+                    if (can_gpu_topk(r->params.top_k)) max_k = std::max(max_k, eff_top_k(r->params.top_k));
+                    else all_gpu_k = false;
+                }
+            }
 
         if (use_ddtree_) {
             // Batched Pairwise-DDTree + Suffix Automaton + Batched df_ingest_ctx!
@@ -2719,11 +2769,12 @@ void MuseEngine::step_decode_batched(const std::vector<int>& decode_slots) {
             if (r->is_stop(bonus_tok)) { release_slot(s, "stop"); continue; }
             if (r->stats.completion_tokens >= r->params.max_tokens) { release_slot(s, "length"); continue; }
 
-            if (tree_use_suffix_ && r->suffix_inited) {
-                if (n_acc > 0) sl.suffix_idx.append(drafts, n_acc);
-                sl.suffix_idx.append(&bonus_tok, 1);
+                if (tree_use_suffix_ && r->suffix_inited) {
+                    if (n_acc > 0) sl.suffix_idx.append(drafts, n_acc);
+                    sl.suffix_idx.append(&bonus_tok, 1);
+                }
+                r->cur_tok = bonus_tok;
             }
-            r->cur_tok = bonus_tok;
         }
     }
 }

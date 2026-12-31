@@ -95,7 +95,11 @@ void dump_json_string(const std::string& s, std::string& out) {
     out.push_back('"');
 }
 
-void py_json_dumps_into(const ojson& v, std::string& out) {
+void py_json_dumps_into(const ojson& v, std::string& out, int depth = 0) {
+    constexpr int kMaxDepth = 64;
+    if (depth > kMaxDepth) {
+        throw std::invalid_argument("JSON nesting depth exceeds limit (64)");
+    }
     if (v.is_null()) {
         out.append("null");
     } else if (v.is_boolean()) {
@@ -120,7 +124,7 @@ void py_json_dumps_into(const ojson& v, std::string& out) {
         for (const auto& elem : v) {
             if (!first) out.append(", ");
             first = false;
-            py_json_dumps_into(elem, out);
+            py_json_dumps_into(elem, out, depth + 1);
         }
         out.push_back(']');
     } else if (v.is_object()) {
@@ -131,7 +135,7 @@ void py_json_dumps_into(const ojson& v, std::string& out) {
             first = false;
             dump_json_string(it.key(), out);
             out.append(": ");
-            py_json_dumps_into(it.value(), out);
+            py_json_dumps_into(it.value(), out, depth + 1);
         }
         out.push_back('}');
     }

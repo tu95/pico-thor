@@ -9027,6 +9027,7 @@ __global__ void k_qsa_dense_causal_softmax_inplace(__nv_bfloat16* __restrict__ S
         mx = fmaxf(mx, bf16_to_f32(s_row[j]));
     }
     __shared__ float sm[8];
+    __shared__ float sm_sum[8];
     const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
     mx = warp_reduce_max(mx);
     if (lane == 0) sm[wid] = mx;
@@ -9051,10 +9052,10 @@ __global__ void k_qsa_dense_causal_softmax_inplace(__nv_bfloat16* __restrict__ S
         }
     }
     l = warp_reduce_sum(l);
-    if (lane == 0) sm[wid] = l;
+    if (lane == 0) sm_sum[wid] = l;
     __syncthreads();
     if (wid == 0) {
-        float v = (lane < 8) ? sm[lane] : 0.0f;
+        float v = (lane < 8) ? sm_sum[lane] : 0.0f;
         v = warp_reduce_sum(v);
         if (lane == 0) d_inv_l[(size_t)kvh * M_q + row] = (v > 0.0f) ? (1.0f / v) : 0.0f;
     }
@@ -19655,7 +19656,7 @@ __global__ void k_qsa_commit_tail_batch(const BatchStepMeta* __restrict__ meta, 
 //   - Path-specific newly-completed compressed indexer groups (<= 2 per node) are scored per-branch!
 //   - Winning accepted path commit copies K/V into cache & updates idx_k_comp + idx_k_tail bit-exactly!
 // ============================================================================
-constexpr size_t kQsaTreeScoreSlotFloats = (size_t)kMaxTreeNodes * 65536ull; // 4 MiB/slot (max_ctx=262144)
+constexpr size_t kQsaTreeScoreSlotFloats = (size_t)kMaxTreeNodes * 65544ull; // max_ctx=262144 + tree tail headroom (row_stride <= 65544)
 constexpr size_t kQsaTreeUnionSlotBytes  = 65536ull; // 32K blocks + 16K u16 masks + cnt + 16B tree_grp_sel
 constexpr int    kTreeUnionHash          = 16384;    // 2x headroom for worst-case 16*512=8192 unique blocks!
 constexpr int    kTreeUnionMask          = kTreeUnionHash - 1;
@@ -19878,7 +19879,7 @@ __global__ void k_qsa_idx_score_tree_mma_batch(const __nv_bfloat16* __restrict__
     const int b = blockIdx.y;
     const int pos0 = meta->pos_start[b];
     const int n_past_g = pos0 >> 2;
-    const int max_g    = (pos0 + kMaxTreeNodes) >> 2;
+    const int max_g    = min((pos0 + kMaxTreeNodes) >> 2, 65536);
     if (max_g <= kIdxTopBlocks) return;
     pdl_wait();
 
@@ -19888,7 +19889,7 @@ __global__ void k_qsa_idx_score_tree_mma_batch(const __nv_bfloat16* __restrict__
     const QsaTreeKvBuf   tkv        = meta->qsa_tree_kv[qi];
     float* scores_buf = scores_base + (size_t)b * kQsaTreeScoreSlotFloats;
 
-    qsa_idx_score_smallt_v8_body<MAX_MT>(iqk_b, idx_k_comp, scores_buf, n_past_g, row_stride, blk);
+    qsa_idx_score_smallt_v8_body<MAX_MT>(iqk_b, idx_k_comp, scores_buf, min(n_past_g, max_g), row_stride, blk);
 
     // Block 0 scores the 0..4 path-specific newly-completed groups g in [n_past_g .. max_g - 1]
     if (blockIdx.x == 0 && max_g > n_past_g) {
@@ -19897,7 +19898,7 @@ __global__ void k_qsa_idx_score_tree_mma_batch(const __nv_bfloat16* __restrict__
         const float inv_sqrt128 = 0.08838834764831845f;
         __shared__ float sm_hsum[4];
         for (int t = 0; t < blk; ++t) {
-            const int n_node_g = (pos0 + (int)meta->tree_depth[b][t] + 1) >> 2;
+            const int n_node_g = min((pos0 + (int)meta->tree_depth[b][t] + 1) >> 2, max_g);
             for (int dg = 0; dg < n_node_g - n_past_g && dg < 4; ++dg) {
                 const __nv_bfloat16* qp = iqk_b + (size_t)t * kIdxProjDim + (size_t)wid * 128 + lane * 4;
                 const __nv_bfloat16* kp = tkv.idx_k_comp + ((size_t)(b * blk + t) * 4 + dg) * 128 + lane * 4;
@@ -19928,9 +19929,9 @@ __global__ void k_qsa_idx_topk_tree_batch_v2(const float* scores_base,
     const int t = blockIdx.x;
     const int b = blockIdx.y;
     const int pos0 = meta->pos_start[b];
-    const int max_g    = (pos0 + kMaxTreeNodes) >> 2;
+    const int max_g    = min((pos0 + kMaxTreeNodes) >> 2, 65536);
     const int row_stride = (max_g + 7) & ~7;
-    const int n_groups = (pos0 + (int)meta->tree_depth[b][t] + 1) >> 2;
+    const int n_groups = min((pos0 + (int)meta->tree_depth[b][t] + 1) >> 2, max_g);
     if (n_groups <= kIdxTopBlocks) return;
     const float* scores_buf = scores_base + (size_t)b * kQsaTreeScoreSlotFloats;
     const uint32_t* my_bits = reinterpret_cast<const uint32_t*>(scores_buf + (size_t)t * row_stride);
@@ -20903,6 +20904,7 @@ void qsa_forward_batch_meta(cublasHandle_t cublas,
             default: go_tr(std::integral_constant<int, 14>{}); break;
         }
         dense_linear(cublas, w.o_proj, scratch_attn_out, out, T_tot, fp8_scratch, stream, false);
+        if (do_sp) { cudaEventDestroy(e0); cudaEventDestroy(e1); }
         return;
     }
 

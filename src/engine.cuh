@@ -15,9 +15,12 @@
 #include "kernels/dflash2.cuh"
 #include "kernels/vision.cuh"
 
+#include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -625,14 +628,82 @@ private:
         }
         return false;
     }
+    // Persistent single-thread background worker (replaces per-chunk ephemeral std::thread spawns).
+    struct BgWorker {
+        std::mutex              mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::thread             th;
+        std::function<void()>   task;
+        bool                    busy = false;
+        bool                    stop = false;
+
+        BgWorker() = default;
+        ~BgWorker() { shutdown(); }
+        BgWorker(const BgWorker&) = delete;
+        BgWorker& operator=(const BgWorker&) = delete;
+
+        void start_locked() {
+            if (th.joinable()) return;
+            th = std::thread([this]() {
+                for (;;) {
+                    std::function<void()> fn;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || static_cast<bool>(task); });
+                        if (stop && !task) return;
+                        fn = std::move(task);
+                        task = nullptr;
+                    }
+                    if (fn) fn();
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        busy = false;
+                    }
+                    cv_done.notify_all();
+                }
+            });
+        }
+
+        void submit(std::function<void()> fn) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return !busy; });
+            if (stop) return;
+            start_locked();
+            task = std::move(fn);
+            busy = true;
+            lk.unlock();
+            cv_work.notify_one();
+        }
+
+        void wait() {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return !busy; });
+        }
+
+        void shutdown() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_work.notify_all();
+            if (th.joinable()) th.join();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                task = nullptr;
+                busy = false;
+            }
+        }
+    };
+
     uint16_t*   h_ple_pf_pinned_[2] = {};            // 2 * [kMaxChunk, 2048] BF16 (160 MiB)
     uint16_t*   h_ple_sync_pinned_  = nullptr;       // 1 * [kMaxChunk, 2048] BF16 (80 MiB)
-    std::thread ple_bg_th_;
+    BgWorker    ple_bg_worker_;
     PleBgEntry  ple_bg_entries_[kMaxSlots];
     int         ple_bg_count_ = 0;
     int         ple_bg_buf_   = 0;
     uint16_t* h_ple_dec_pinned_ = nullptr;           // [kMaxSlots * 8, 2048] BF16 = 128 KiB (collision-free!)
-    std::thread dec_ple_bg_th_;
+    BgWorker    dec_ple_bg_worker_;
     int         dec_ple_bg_B_ = 0;
     int         dec_ple_bg_sids_[kMaxSlots] = {};
     int32_t     dec_ple_bg_toks_[kMaxSlots] = {};

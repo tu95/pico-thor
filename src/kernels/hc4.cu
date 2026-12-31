@@ -1164,6 +1164,8 @@ __global__ void k_hc4_inj_norm_down_4s(const __nv_bfloat16* hyper,             /
 
     __shared__ __half sm_xn[4][kHidden]; // 16 KiB (M <= 4 exact!)
     __shared__ float  sm_red[2][4];
+    __shared__ float  sm_abl_c[2];
+    __shared__ float  sm_inv;
 
     const __nv_bfloat162* wn0p = reinterpret_cast<const __nv_bfloat162*>(&wn0);
     const __nv_bfloat162* wn1p = reinterpret_cast<const __nv_bfloat162*>(&wn1);
@@ -1198,10 +1200,10 @@ __global__ void k_hc4_inj_norm_down_4s(const __nv_bfloat16* hyper,             /
             if (wid == 0) {
                 float v0 = warp_reduce_sum((lane < 4) ? sm_red[0][lane] : 0.0f);
                 float v1 = warp_reduce_sum((lane < 4) ? sm_red[1][lane] : 0.0f);
-                if (lane == 0) { sm_red[0][0] = -abl_a0 * v0; sm_red[1][0] = -abl_a1 * v1; }
+                if (lane == 0) { sm_abl_c[0] = -abl_a0 * v0; sm_abl_c[1] = -abl_a1 * v1; }
             }
             __syncthreads();
-            const float c0 = sm_red[0][0], c1 = sm_red[1][0];
+            const float c0 = sm_abl_c[0], c1 = sm_abl_c[1];
             __nv_bfloat162* o0 = reinterpret_cast<__nv_bfloat162*>(&bv0);
             __nv_bfloat162* o1 = reinterpret_cast<__nv_bfloat162*>(&bv1);
 #pragma unroll
@@ -1249,10 +1251,10 @@ __global__ void k_hc4_inj_norm_down_4s(const __nv_bfloat16* hyper,             /
         __syncthreads();
         if (wid == 0) {
             float tot = warp_reduce_sum((lane < 4) ? sm_red[0][lane] : 0.0f);
-            if (lane == 0) sm_red[0][0] = rsqrtf(tot / (float)kHidden + kRmsEps);
+            if (lane == 0) sm_inv = rsqrtf(tot / (float)kHidden + kRmsEps);
         }
         __syncthreads();
-        const float inv = sm_red[0][0];
+        const float inv = sm_inv;
 
         uint4 xout0, xout1, xf0, xf1;
         __nv_bfloat162* xo0 = reinterpret_cast<__nv_bfloat162*>(&xout0);
@@ -1411,6 +1413,8 @@ void k_hc4_inj_norm_down_m1(const __nv_bfloat16* hyper,                   // [1,
 
     __shared__ __half sm_xn[kHidden]; // ONLY 4 KiB!
     __shared__ float  sm_red[2][4];
+    __shared__ float  sm_abl_c[2];
+    __shared__ float  sm_inv;
 
     const uint4* bp = reinterpret_cast<const uint4*>(block_out);
     uint4 bv0 = bp[tx * 2 + 0];
@@ -1442,10 +1446,10 @@ void k_hc4_inj_norm_down_m1(const __nv_bfloat16* hyper,                   // [1,
         if (wid == 0) {
             float v0 = warp_reduce_sum((lane < 4) ? sm_red[0][lane] : 0.0f);
             float v1 = warp_reduce_sum((lane < 4) ? sm_red[1][lane] : 0.0f);
-            if (lane == 0) { sm_red[0][0] = -abl_a0 * v0; sm_red[1][0] = -abl_a1 * v1; }
+            if (lane == 0) { sm_abl_c[0] = -abl_a0 * v0; sm_abl_c[1] = -abl_a1 * v1; }
         }
         __syncthreads();
-        const float c0 = sm_red[0][0], c1 = sm_red[1][0];
+        const float c0 = sm_abl_c[0], c1 = sm_abl_c[1];
         __nv_bfloat162* o0 = reinterpret_cast<__nv_bfloat162*>(&bv0);
         __nv_bfloat162* o1 = reinterpret_cast<__nv_bfloat162*>(&bv1);
 #pragma unroll
@@ -1500,10 +1504,10 @@ void k_hc4_inj_norm_down_m1(const __nv_bfloat16* hyper,                   // [1,
     __syncthreads();
     if (wid == 0) {
         float tot = warp_reduce_sum((lane < 4) ? sm_red[0][lane] : 0.0f);
-        if (lane == 0) sm_red[0][0] = rsqrtf(tot / (float)kHidden + kRmsEps);
+        if (lane == 0) sm_inv = rsqrtf(tot / (float)kHidden + kRmsEps);
     }
     __syncthreads();
-    const float inv = sm_red[0][0];
+    const float inv = sm_inv;
 
     const uint4* wnp = reinterpret_cast<const uint4*>(next_norm + row_off);
     const uint4 wn0 = __ldg(wnp + tx * 2 + 0);
@@ -3008,6 +3012,7 @@ __global__ void k_hc4_inject_add_norm_4x(__nv_bfloat16* hyper,                  
     float2 b2 = __bfloat1622float2(bp2[2]), b3 = __bfloat1622float2(bp2[3]);
 
     __shared__ float sm[2][8];
+    __shared__ float sm_abl_c[2];
     if (abl_u0 && abl_u1) {
         float d0 = fmaf(b0.x, a0.x, fmaf(b0.y, a0.y, fmaf(b1.x, a0.z, fmaf(b1.y, a0.w,
                    fmaf(b2.x, a1.x, fmaf(b2.y, a1.y, fmaf(b3.x, a1.z, b3.y * a1.w)))))));
@@ -3020,10 +3025,10 @@ __global__ void k_hc4_inject_add_norm_4x(__nv_bfloat16* hyper,                  
         if (wid == 0) {
             float v0 = warp_reduce_sum((lane < 8) ? sm[0][lane] : 0.0f);
             float v1 = warp_reduce_sum((lane < 8) ? sm[1][lane] : 0.0f);
-            if (lane == 0) { sm[0][0] = -abl_a0 * v0; sm[1][0] = -abl_a1 * v1; }
+            if (lane == 0) { sm_abl_c[0] = -abl_a0 * v0; sm_abl_c[1] = -abl_a1 * v1; }
         }
         __syncthreads();
-        const float c0 = sm[0][0], c1 = sm[1][0];
+        const float c0 = sm_abl_c[0], c1 = sm_abl_c[1];
         __nv_bfloat162 p0 = __floats2bfloat162_rn(fmaf(c1, g0.x, fmaf(c0, a0.x, b0.x)), fmaf(c1, g0.y, fmaf(c0, a0.y, b0.y)));
         __nv_bfloat162 p1 = __floats2bfloat162_rn(fmaf(c1, g0.z, fmaf(c0, a0.z, b1.x)), fmaf(c1, g0.w, fmaf(c0, a0.w, b1.y)));
         __nv_bfloat162 p2 = __floats2bfloat162_rn(fmaf(c1, g1.x, fmaf(c0, a1.x, b2.x)), fmaf(c1, g1.y, fmaf(c0, a1.y, b2.y)));
@@ -3132,6 +3137,8 @@ __global__ void k_hc4_inject_add_norm_and_injw(__nv_bfloat16* __restrict__ hyper
     }
 
     __shared__ float smem[8];
+    __shared__ float sm_inv;
+    __shared__ float sm_abl_c[2];
     __shared__ float sm_inj[4][8];
 
     if (abl_u0 && abl_u1) {
@@ -3150,10 +3157,10 @@ __global__ void k_hc4_inject_add_norm_and_injw(__nv_bfloat16* __restrict__ hyper
         if (wid == 0) {
             float v0 = warp_reduce_sum((lane < 8) ? sm_inj[0][lane] : 0.0f);
             float v1 = warp_reduce_sum((lane < 8) ? sm_inj[1][lane] : 0.0f);
-            if (lane == 0) { sm_inj[0][0] = -abl_a0 * v0; sm_inj[1][0] = -abl_a1 * v1; }
+            if (lane == 0) { sm_abl_c[0] = -abl_a0 * v0; sm_abl_c[1] = -abl_a1 * v1; }
         }
         __syncthreads();
-        const float c0 = sm_inj[0][0], c1 = sm_inj[1][0];
+        const float c0 = sm_abl_c[0], c1 = sm_abl_c[1];
         __nv_bfloat162 p0 = __floats2bfloat162_rn(fmaf(c1, g0.x, fmaf(c0, a0.x, b0.x)), fmaf(c1, g0.y, fmaf(c0, a0.y, b0.y)));
         __nv_bfloat162 p1 = __floats2bfloat162_rn(fmaf(c1, g0.z, fmaf(c0, a0.z, b1.x)), fmaf(c1, g0.w, fmaf(c0, a0.w, b1.y)));
         __nv_bfloat162 p2 = __floats2bfloat162_rn(fmaf(c1, g1.x, fmaf(c0, a1.x, b2.x)), fmaf(c1, g1.y, fmaf(c0, a1.y, b2.y)));
@@ -3200,10 +3207,10 @@ __global__ void k_hc4_inject_add_norm_and_injw(__nv_bfloat16* __restrict__ hyper
         if (wid == 0) {
             float v = (lane < 8) ? smem[lane] : 0.0f;
             v = warp_reduce_sum(v);
-            if (lane == 0) smem[0] = rsqrtf(v / (float)kHidden + kRmsEps);
+            if (lane == 0) sm_inv = rsqrtf(v / (float)kHidden + kRmsEps);
         }
         __syncthreads();
-        const float inv = smem[0];
+        const float inv = sm_inv;
 
         float2 wf0 = __bfloat1622float2(wp2[0]), wf1 = __bfloat1622float2(wp2[1]);
         float2 wf2 = __bfloat1622float2(wp2[2]), wf3 = __bfloat1622float2(wp2[3]);
@@ -3395,6 +3402,7 @@ __global__ void k_hc4_inject_add_norm_and_injw_batched(__nv_bfloat16* __restrict
 
     __shared__ float sm_inv[4];
     __shared__ float sm_red[4][8];
+    __shared__ float sm_abl_c[2];
 
     if (abl_u0 && abl_u1) {
         const float4* u0p = reinterpret_cast<const float4*>(abl_u0) + tx * 2;
@@ -3412,10 +3420,10 @@ __global__ void k_hc4_inject_add_norm_and_injw_batched(__nv_bfloat16* __restrict
         if (wid == 0) {
             float v0 = warp_reduce_sum((lane < 8) ? sm_red[0][lane] : 0.0f);
             float v1 = warp_reduce_sum((lane < 8) ? sm_red[1][lane] : 0.0f);
-            if (lane == 0) { sm_red[0][0] = -abl_a0 * v0; sm_red[1][0] = -abl_a1 * v1; }
+            if (lane == 0) { sm_abl_c[0] = -abl_a0 * v0; sm_abl_c[1] = -abl_a1 * v1; }
         }
         __syncthreads();
-        const float c0 = sm_red[0][0], c1 = sm_red[1][0];
+        const float c0 = sm_abl_c[0], c1 = sm_abl_c[1];
         __nv_bfloat162 p0 = __floats2bfloat162_rn(fmaf(c1, g0.x, fmaf(c0, a0.x, b0.x)), fmaf(c1, g0.y, fmaf(c0, a0.y, b0.y)));
         __nv_bfloat162 p1 = __floats2bfloat162_rn(fmaf(c1, g0.z, fmaf(c0, a0.z, b1.x)), fmaf(c1, g0.w, fmaf(c0, a0.w, b1.y)));
         __nv_bfloat162 p2 = __floats2bfloat162_rn(fmaf(c1, g1.x, fmaf(c0, a1.x, b2.x)), fmaf(c1, g1.y, fmaf(c0, a1.y, b2.y)));
@@ -3762,6 +3770,7 @@ k_hc4_inject_add_norm_and_injw_t4(__nv_bfloat16* __restrict__ hyper,       // [T
                 sm_red[tt * 2 + 1][wid] = d1;
             }
         }
+        __shared__ float sm_abl_c[NT * 2];
         __syncthreads();
         if (wid < (NT >> 1)) {
             const int idx = wid * 4 + (lane >> 3);
@@ -3770,13 +3779,13 @@ k_hc4_inject_add_norm_and_injw_t4(__nv_bfloat16* __restrict__ hyper,       // [T
             v += __shfl_xor_sync(0xffffffffu, v, 4);
             v += __shfl_xor_sync(0xffffffffu, v, 2);
             v += __shfl_xor_sync(0xffffffffu, v, 1);
-            if (w == 0) sm_red[idx][0] = ((idx & 1) == 0 ? -abl_a0 : -abl_a1) * v;
+            if (w == 0) sm_abl_c[idx] = ((idx & 1) == 0 ? -abl_a0 : -abl_a1) * v;
         }
         __syncthreads();
 #pragma unroll
         for (int tt = 0; tt < NT; ++tt) {
             if (tt < cnt) {
-                const float c0 = sm_red[tt * 2 + 0][0], c1 = sm_red[tt * 2 + 1][0];
+                const float c0 = sm_abl_c[tt * 2 + 0], c1 = sm_abl_c[tt * 2 + 1];
                 __nv_bfloat162* bp = reinterpret_cast<__nv_bfloat162*>(&b_bf16[tt]);
                 const float2 b0 = __bfloat1622float2(bp[0]), b1 = __bfloat1622float2(bp[1]);
                 const float2 b2 = __bfloat1622float2(bp[2]), b3 = __bfloat1622float2(bp[3]);
@@ -4049,6 +4058,7 @@ k_hc4_inject_add_norm_and_injw_batched_t2(__nv_bfloat16* __restrict__ hyper,    
 
     __shared__ float sm_inv[2][4];
     __shared__ float sm_red[8][8];
+    __shared__ float sm_abl_c[2];
 
     if (abl_u0 && abl_u1) {
         const float4* u0p = reinterpret_cast<const float4*>(abl_u0) + tx * 2;
@@ -4066,10 +4076,10 @@ k_hc4_inject_add_norm_and_injw_batched_t2(__nv_bfloat16* __restrict__ hyper,    
             if (wid == 0) {
                 float v0 = warp_reduce_sum((lane < 8) ? sm_red[0][lane] : 0.0f);
                 float v1 = warp_reduce_sum((lane < 8) ? sm_red[1][lane] : 0.0f);
-                if (lane == 0) { sm_red[0][0] = -abl_a0 * v0; sm_red[1][0] = -abl_a1 * v1; }
+                if (lane == 0) { sm_abl_c[0] = -abl_a0 * v0; sm_abl_c[1] = -abl_a1 * v1; }
             }
             __syncthreads();
-            const float c0 = sm_red[0][0], c1 = sm_red[1][0];
+            const float c0 = sm_abl_c[0], c1 = sm_abl_c[1];
             b0 = __bfloat1622float2(__floats2bfloat162_rn(fmaf(c1, g0.x, fmaf(c0, a0.x, b0.x)), fmaf(c1, g0.y, fmaf(c0, a0.y, b0.y))));
             b1 = __bfloat1622float2(__floats2bfloat162_rn(fmaf(c1, g0.z, fmaf(c0, a0.z, b1.x)), fmaf(c1, g0.w, fmaf(c0, a0.w, b1.y))));
             b2 = __bfloat1622float2(__floats2bfloat162_rn(fmaf(c1, g1.x, fmaf(c0, a1.x, b2.x)), fmaf(c1, g1.y, fmaf(c0, a1.y, b2.y))));
@@ -4350,6 +4360,7 @@ k_hc4_inject_add_norm_v8_noinj(__nv_bfloat16* __restrict__ hyper,
 
     __shared__ float sm_inv[2];
     __shared__ float sm_red[2][4];
+    __shared__ float sm_abl_c[2];
 
     if (abl_u0 && abl_u1) {
         float d0 = 0.0f, d1 = 0.0f;
@@ -4370,10 +4381,10 @@ k_hc4_inject_add_norm_v8_noinj(__nv_bfloat16* __restrict__ hyper,
             float v0 = sm_red[0][lane], v1 = sm_red[1][lane];
             v0 += __shfl_xor_sync(0xFu, v0, 2); v0 += __shfl_xor_sync(0xFu, v0, 1);
             v1 += __shfl_xor_sync(0xFu, v1, 2); v1 += __shfl_xor_sync(0xFu, v1, 1);
-            if (lane == 0) { sm_red[0][0] = -abl_a0 * v0; sm_red[1][0] = -abl_a1 * v1; }
+            if (lane == 0) { sm_abl_c[0] = -abl_a0 * v0; sm_abl_c[1] = -abl_a1 * v1; }
         }
         __syncthreads();
-        const float c0 = sm_red[0][0], c1 = sm_red[1][0];
+        const float c0 = sm_abl_c[0], c1 = sm_abl_c[1];
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const float4 a = __ldg(u0p + q), g = __ldg(u1p + q);
@@ -4498,6 +4509,7 @@ k_hc4_inject_add_norm_and_injw_batched_v8(__nv_bfloat16* __restrict__ hyper,
 
     __shared__ float sm_inv[4];
     __shared__ float sm_red[4][4];
+    __shared__ float sm_abl_c[2];
 
     if (abl_u0 && abl_u1) {
         float d0 = 0.0f, d1 = 0.0f;
@@ -4518,10 +4530,10 @@ k_hc4_inject_add_norm_and_injw_batched_v8(__nv_bfloat16* __restrict__ hyper,
             float v0 = sm_red[0][lane], v1 = sm_red[1][lane];
             v0 += __shfl_xor_sync(0xFu, v0, 2); v0 += __shfl_xor_sync(0xFu, v0, 1);
             v1 += __shfl_xor_sync(0xFu, v1, 2); v1 += __shfl_xor_sync(0xFu, v1, 1);
-            if (lane == 0) { sm_red[0][0] = -abl_a0 * v0; sm_red[1][0] = -abl_a1 * v1; }
+            if (lane == 0) { sm_abl_c[0] = -abl_a0 * v0; sm_abl_c[1] = -abl_a1 * v1; }
         }
         __syncthreads();
-        const float c0 = sm_red[0][0], c1 = sm_red[1][0];
+        const float c0 = sm_abl_c[0], c1 = sm_abl_c[1];
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const float4 a = __ldg(u0p + q), g = __ldg(u1p + q);
@@ -4731,6 +4743,7 @@ k_hc4_inject_add_norm_v8_l2xn(__nv_bfloat16* __restrict__ hyper,          // [ts
 
     __shared__ float sm_red[4][4];
     __shared__ float sm_inv[2];
+    __shared__ float sm_abl_c[2];
 
     if (abl_u0 && abl_u1) {
         float d0 = 0.0f, d1 = 0.0f;
@@ -4751,10 +4764,10 @@ k_hc4_inject_add_norm_v8_l2xn(__nv_bfloat16* __restrict__ hyper,          // [ts
             float v0 = sm_red[0][lane], v1 = sm_red[1][lane];
             v0 += __shfl_xor_sync(0xFu, v0, 2); v0 += __shfl_xor_sync(0xFu, v0, 1);
             v1 += __shfl_xor_sync(0xFu, v1, 2); v1 += __shfl_xor_sync(0xFu, v1, 1);
-            if (lane == 0) { sm_red[0][0] = -abl_a0 * v0; sm_red[1][0] = -abl_a1 * v1; }
+            if (lane == 0) { sm_abl_c[0] = -abl_a0 * v0; sm_abl_c[1] = -abl_a1 * v1; }
         }
         __syncthreads();
-        const float c0 = sm_red[0][0], c1 = sm_red[1][0];
+        const float c0 = sm_abl_c[0], c1 = sm_abl_c[1];
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const float4 a = __ldg(u0p + q), g = __ldg(u1p + q);
@@ -4922,6 +4935,8 @@ __global__ void k_hc4_inject_add_norm_and_injw_v8(__nv_bfloat16* __restrict__ hy
     }
 
     __shared__ float smem[4];
+    __shared__ float sm_inv;
+    __shared__ float sm_abl_c[2];
     __shared__ float sm_inj[4][4];
 
     if (abl_u0 && abl_u1) {
@@ -4941,10 +4956,10 @@ __global__ void k_hc4_inject_add_norm_and_injw_v8(__nv_bfloat16* __restrict__ hy
             float v0 = sm_inj[0][lane], v1 = sm_inj[1][lane];
             v0 += __shfl_xor_sync(0xFu, v0, 2); v0 += __shfl_xor_sync(0xFu, v0, 1);
             v1 += __shfl_xor_sync(0xFu, v1, 2); v1 += __shfl_xor_sync(0xFu, v1, 1);
-            if (lane == 0) { sm_inj[0][0] = -abl_a0 * v0; sm_inj[1][0] = -abl_a1 * v1; }
+            if (lane == 0) { sm_abl_c[0] = -abl_a0 * v0; sm_abl_c[1] = -abl_a1 * v1; }
         }
         __syncthreads();
-        const float c0 = sm_inj[0][0], c1 = sm_inj[1][0];
+        const float c0 = sm_abl_c[0], c1 = sm_abl_c[1];
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             float4 a = __ldg(u0p + q), g = __ldg(u1p + q);
@@ -4991,10 +5006,10 @@ __global__ void k_hc4_inject_add_norm_and_injw_v8(__nv_bfloat16* __restrict__ hy
             float v = smem[lane];
             v += __shfl_xor_sync(0xFu, v, 2);
             v += __shfl_xor_sync(0xFu, v, 1);
-            if (lane == 0) smem[0] = rsqrtf(v / (float)kHidden + kRmsEps);
+            if (lane == 0) sm_inv = rsqrtf(v / (float)kHidden + kRmsEps);
         }
         __syncthreads();
-        const float inv = smem[0];
+        const float inv = sm_inv;
 
         uint32_t ov[8];
         __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(ov);

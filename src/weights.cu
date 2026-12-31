@@ -6,13 +6,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
+#include <functional>
+#include <mutex>
+#include <thread>
 
 namespace pico {
 namespace {
@@ -74,11 +76,102 @@ bool pread_all(int fd, void* dst, size_t n, uint64_t off) {
     size_t done = 0;
     while (done < n) {
         ssize_t r = ::pread(fd, p + done, n - done, (off_t)(off + done));
-        if (r <= 0) return false;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
         done += (size_t)r;
     }
     return true;
 }
+
+// Scoped startup I/O thread pool: avoids creating permanent libgomp TLS thread pools during weight loading.
+struct LoadThreadPool {
+    static constexpr int kWorkers = 7; // + caller = 8 threads
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> threads;
+    const std::function<void(int)>* cur_fn = nullptr;
+    std::atomic<int> next_idx{0};
+    int cur_n = 0;
+    uint64_t gen = 0;
+    int active = 0;
+    int done = 0;
+    bool stop = false;
+
+    LoadThreadPool() {
+        threads.reserve(kWorkers);
+        for (int i = 0; i < kWorkers; ++i) {
+            threads.emplace_back([this, i]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    const std::function<void(int)>* fn = nullptr;
+                    int n = 0;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || (gen != seen && i < active); });
+                        if (stop) return;
+                        seen = gen;
+                        fn = cur_fn;
+                        n = cur_n;
+                    }
+                    if (fn) {
+                        for (;;) {
+                            int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= n) break;
+                            (*fn)(idx);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (++done == active) cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~LoadThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& t : threads) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void parallel_for(int n, const std::function<void(int)>& fn) {
+        if (n <= 1) {
+            for (int i = 0; i < n; ++i) fn(i);
+            return;
+        }
+        const int nw = std::min(kWorkers, n - 1);
+        next_idx.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cur_fn = &fn;
+            cur_n = n;
+            active = nw;
+            done = 0;
+            ++gen;
+        }
+        cv_work.notify_all();
+        for (;;) {
+            int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= n) break;
+            fn(idx);
+        }
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return done == active; });
+            cur_fn = nullptr;
+        }
+    }
+};
 
 struct FileCache {
     std::vector<int> fds;
@@ -344,6 +437,7 @@ bool ModelWeights::load(const std::string& target_dir,
         // Load stage-active layers (Stage 1: 0..23, Stage 2: 20..39, Standalone: 0..39)
         const int l_begin = (pp_stage == 2) ? 20 : 0;
         const int l_end   = (pp_stage == 1) ? 24 : kLayers;
+        LoadThreadPool load_pool;
         std::vector<float> h_s2(kExperts);
         for (int l = 0; l < kLayers; ++l) {
             LayerWeights& lw = layers[l];
@@ -455,11 +549,8 @@ bool ModelWeights::load(const std::string& target_dir,
                     uint8_t* h_w_base = h_bounce[s];
                     uint8_t* h_s_base = h_bounce[s] + (size_t)kBatchGU * gu_w_bytes;
                     std::atomic<bool> io_ok{true};
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(8)
-#endif
-                    for (int i = 0; i < ne; ++i) {
-                        if (!io_ok.load(std::memory_order_relaxed)) continue;
+                    load_pool.parallel_for(ne, [&](int i) {
+                        if (!io_ok.load(std::memory_order_relaxed)) return;
                         int e = e0 + i;
                         std::string local_err;
                         if (!fc.read(*jobs[i].gw, h_w_base + (size_t)i * gu_w_bytes, local_err) ||
@@ -470,7 +561,7 @@ bool ModelWeights::load(const std::string& target_dir,
                             !fc.read(*jobs[i].u2, &h_us2[e], local_err)) {
                             io_ok.store(false, std::memory_order_relaxed);
                         }
-                    }
+                    });
                     if (!io_ok.load()) {
                         err = "NVFP4 gate/up pread failed at layer " + std::to_string(l);
                         cleanup(); return false;
@@ -517,11 +608,8 @@ bool ModelWeights::load(const std::string& target_dir,
                     uint8_t* h_w_base = h_bounce[s];
                     uint8_t* h_s_base = h_bounce[s] + (size_t)kBatchD * kDownCodeBytes;
                     std::atomic<bool> io_ok{true};
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(8)
-#endif
-                    for (int i = 0; i < ne; ++i) {
-                        if (!io_ok.load(std::memory_order_relaxed)) continue;
+                    load_pool.parallel_for(ne, [&](int i) {
+                        if (!io_ok.load(std::memory_order_relaxed)) return;
                         int e = e0 + i;
                         std::string local_err;
                         if (!fc.read(*jobs[i].w,  h_w_base + (size_t)i * kDownCodeBytes, local_err) ||
@@ -529,7 +617,7 @@ bool ModelWeights::load(const std::string& target_dir,
                             !fc.read(*jobs[i].s2, &h_s2[e], local_err)) {
                             io_ok.store(false, std::memory_order_relaxed);
                         }
-                    }
+                    });
                     if (!io_ok.load()) {
                         err = "NVFP4 down pread failed at layer " + std::to_string(l);
                         cleanup(); return false;
